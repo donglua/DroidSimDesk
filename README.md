@@ -1,25 +1,39 @@
 # DroidSimDesk
 
-安卓模拟桌面：基于 droidsim / android apksim 的轻量桌面控制台与多实例调试工作台。
+安卓模拟桌面：基于 droidsim / android apksim 的轻量桌面控制台。
 Tauri v2 + Rust core + React/TypeScript。core 不依赖 Tauri，后续可拆 daemon 或迁移 GUI 框架。
 
-## 状态
+droidsim 是 Google Android CLI 里隐藏的 apksim（`ANDROID_CLI_APKSIM=1 android apksim`）：
+单应用跑在宿主原生进程里，无虚拟机、无系统镜像，约 0.5GB 内存、秒开。
+仅 macOS arm64 与 Linux x86_64；无 Play 服务/系统 UI，定位是「快速看 UI」而非替代模拟器。
 
-MVP 骨架：环境自检、实例发现（`~/.apksim/run/*/control.sock`）、实例状态机、
-Safe-ADB 命令守卫、日志面板。真实 droidsim 契约（CLI 参数、socket 帧协议）待探针核实，
-见 `docs/PLAN.md` 的 H1–H9 清单；未核实前不假装可用，界面会如实标注。
+## 能做什么
+
+- 拖拽或填写 APK 路径，一键安装并运行（自动起 apksim adbd 实例、Safe-ADB 安装启动）
+- 实时截图预览（control.sock `screenshot` 轮询），点击画面即触摸
+- Back / Home / 旋转 / 文本输入 / 视图树（dump-views）/ logcat / 停止实例
+- 实例自动发现（`~/.apksim/run/*/control.sock`）、环境自检、深浅色
+
+## 前置
+
+1. Android CLI：`brew install --cask android-cli`（macOS）；首次运行会下载约 600MB droidsim 运行时包
+2. `adb` 在 PATH 里；包名自动识别需 `aapt2`（没有就手填包名）
 
 ## 开发
 
 ```bash
 npm install
 npm run tauri dev
+cargo test -p droidsim-core
 ```
 
 Linux 依赖：`libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev`
 
 ## 结构
 
-- `crates/droidsim-core` — 状态机、Safe-ADB、实例发现、环境探针（无 Tauri 依赖）
+- `crates/droidsim-core` — control.sock 客户端、启动编排、Safe-ADB、实例发现、环境探针（无 Tauri 依赖）
 - `src-tauri` — Tauri 壳与 invoke 命令
 - `src` — React 界面（哑渲染，状态来自 core）
+
+control.sock 是上游未公开协议（Android CLI 1.1.17205650 实测），升级 CLI 后可能变化；
+协议参考见 docs/PLAN.md。MIT OR Apache-2.0。

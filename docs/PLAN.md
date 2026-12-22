@@ -6,7 +6,16 @@
 选型：Tauri v2 + Rust + React 19/TS。core 禁止依赖 tauri crate；状态机与派生计算下沉 Rust；
 帧抽象为框架无关 FrameBuffer，预留迁移 GPUI/Rune 的可能（约 65–70% 代码可复用）。
 
-## 开工探针 H1–H9（未核实前不写死）
+## 探针结论（2026-12-22，公开逆向资料核实）
+
+control.sock 协议：一连接一命令 `COMMAND ARGS\n`，半关闭写端，回复 `OK <len>\n<payload>`
+或 `ERR <msg>`；命令含 ping/dump-views/windows/display/screenshot/input/back/rotate/
+location/sensor/am/quit/logcat。启动：`ANDROID_CLI_APKSIM=1 android apksim -- adbd
+--headless --port P --instance NAME`，再 adb install + am start。adb 侧 input/screencap/
+uiautomator 不可用、force-stop 卡约 30 秒，一律走 socket。参考：
+https://gist.github.com/tajchert/c7e45d3c9037e4a82995e634a4856766（Android CLI 1.1.17205650）
+
+## 原探针清单 H1–H9
 
 1. droidsim CLI 参数与子命令
 2. control.sock 帧协议（dump-views/screenshot/input/rotation/location/layers/quit）
@@ -20,7 +29,8 @@
 
 ## 里程碑
 
-- M0 探针与骨架（本批）
+- M0 探针与骨架 ✅
+- M1+M2 合并落地：control.sock 客户端、APK 一键安装运行、截图预览点击触摸、Back/Home/旋转/文本/视图树/logcat ✅（假实例替身验证；真实 droidsim 待 Mac 实机）
 - M1 生命周期与 Safe-ADB
 - M2 MVP 界面闭环：启停、Back/Home/旋转、拖拽 APK 热重装、截图
 - M3 日志监控与封板
