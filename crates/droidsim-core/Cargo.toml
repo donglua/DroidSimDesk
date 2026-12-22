@@ -1,0 +1,9 @@
+[package]
+name = "droidsim-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DroidSimDesk core: instance state machine, Safe-ADB guard, environment probe. No Tauri dependency."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
