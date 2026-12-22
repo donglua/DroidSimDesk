@@ -100,7 +100,7 @@ export default function App() {
           <button className="primary wide" disabled={busy || !apk} onClick={launch}>
             {busy ? "启动中…" : "▶ 安装并运行"}</button>
           {!runtimeReady && <p className="hint">{env?.os === "macos"
-            ? "先装 Android CLI：brew install --cask android-cli。"
+            ? "先装 Android CLI：curl -fsSL https://dl.google.com/android/cli/latest/darwin_arm64/install.sh | bash"
             : env?.os === "windows"
               ? "Windows 上 droidsim 运行时暂不支持（仅 macOS arm64 / Linux x86_64），界面可预览。"
               : "先装 Android CLI（Linux 版）并确保 android 在 PATH 里。"}

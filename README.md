@@ -16,7 +16,11 @@ droidsim 运行时仅 macOS arm64 与 Linux x86_64（Windows 版仅界面预览�
 
 ## 前置
 
-1. Android CLI：`brew install --cask android-cli`（macOS）；首次运行会下载约 600MB droidsim 运行时包
+1. Android CLI（macOS arm64）：
+   ```bash
+   curl -fsSL https://dl.google.com/android/cli/latest/darwin_arm64/install.sh | bash
+   ```
+   首次运行会下载约 600MB droidsim 运行时包
 2. `adb` 在 PATH 里；包名自动识别需 `aapt2`（没有就手填包名）
 
 ## 开发
