@@ -1,32 +1,83 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 type ToolStatus = { name: string; found: boolean; path: string | null };
 type EnvReport = { os: string; arch: string; tools: ToolStatus[]; discovered_instances: number };
 type Instance = { id: string; run_dir: string; has_control_socket: boolean };
 
-const demoEnv: EnvReport = {
-  os: "preview", arch: "preview", discovered_instances: 0,
-  tools: [
-    { name: "droidsim", found: false, path: null },
-    { name: "apksim", found: false, path: null },
-    { name: "adb", found: false, path: null },
-  ],
-};
-
 export default function App() {
-  const [env, setEnv] = useState<EnvReport>(demoEnv);
+  const [env, setEnv] = useState<EnvReport | null>(null);
   const [instances, setInstances] = useState<Instance[]>([]);
-  const [log, setLog] = useState<string[]>(["界面预览模式：未连接 Tauri core"]);
+  const [selected, setSelected] = useState<string>("");
+  const [log, setLog] = useState<string[]>([]);
   const [dark, setDark] = useState(true);
+  const [apk, setApk] = useState("");
+  const [pkg, setPkg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [shot, setShot] = useState<string>("");
+  const [autoShot, setAutoShot] = useState(true);
+  const [text, setText] = useState("");
+  const [panel, setPanel] = useState("");
+  const imgRef = useRef<HTMLImageElement>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [e, i, l] = await Promise.all([
+        invoke<EnvReport>("env_report"), invoke<Instance[]>("list_instances"),
+        invoke<string[]>("app_log")]);
+      setEnv(e); setInstances(i); setLog(l);
+      setSelected((s) => s || i.find((x) => x.has_control_socket)?.id || i[0]?.id || "");
+    } catch { /* preview mode */ }
+  }, []);
+  useEffect(() => { refresh(); const t = setInterval(refresh, 3000); return () => clearInterval(t); }, [refresh]);
 
   useEffect(() => {
-    invoke<EnvReport>("env_report").then(setEnv).catch(() => {});
-    invoke<Instance[]>("list_instances").then(setInstances).catch(() => {});
-    invoke<string[]>("app_log").then(setLog).catch(() => {});
+    let un: (() => void) | undefined;
+    getCurrentWebview().onDragDropEvent((e) => {
+      if (e.payload.type === "drop") {
+        const f = e.payload.paths.find((p) => p.toLowerCase().endsWith(".apk"));
+        if (f) setApk(f);
+      }
+    }).then((u) => { un = u; }).catch(() => {});
+    return () => un?.();
   }, []);
 
-  const runtimeReady = env.tools.some((t) => t.found && t.name !== "adb");
+  const grab = useCallback(async () => {
+    if (!selected) return;
+    try { setShot(await invoke<string>("screenshot", { instance: selected })); } catch { /* not running */ }
+  }, [selected]);
+  useEffect(() => {
+    grab();
+    if (!autoShot) return;
+    const t = setInterval(grab, 2000); return () => clearInterval(t);
+  }, [grab, autoShot]);
+
+  const ctl = async (command: string, show = false) => {
+    if (!selected) return;
+    try {
+      const out = await invoke<string>("control", { instance: selected, command });
+      if (show) setPanel(out.slice(0, 20000));
+      setTimeout(grab, 350);
+    } catch (e) { setPanel(String(e)); }
+  };
+  const launch = async () => {
+    setBusy(true); setPanel("启动中…首次运行 Android CLI 会下载约 600MB 运行时包，请稍候。");
+    try {
+      const out = await invoke<string>("launch_apk", {
+        apk, instance: selected || "desk1", port: 15555, package: pkg || null });
+      setPanel(out); if (!selected) setSelected("desk1");
+      await refresh(); setTimeout(grab, 800);
+    } catch (e) { setPanel(String(e)); } finally { setBusy(false); }
+  };
+  const tap = (e: React.MouseEvent) => {
+    const img = imgRef.current; if (!img || !selected) return;
+    const r = img.getBoundingClientRect();
+    const x = Math.round((e.clientX - r.left) / r.width * img.naturalWidth);
+    const y = Math.round((e.clientY - r.top) / r.height * img.naturalHeight);
+    ctl(`input tap ${x} ${y}`);
+  };
+  const runtimeReady = !!env?.tools.find((t) => t.name === "android")?.found;
 
   return (
     <div className={dark ? "app dark" : "app light"}>
@@ -35,50 +86,70 @@ export default function App() {
           <span className="subtitle">安卓模拟桌面</span></div>
         <div className="top-actions">
           <span className={runtimeReady ? "pill ok" : "pill warn"}>
-            {runtimeReady ? "运行时已就绪" : "未检测到 droidsim"}
-          </span>
+            {runtimeReady ? "Android CLI 已就绪" : "未检测到 Android CLI"}</span>
           <button onClick={() => setDark(!dark)}>{dark ? "浅色" : "深色"}</button>
-          <button className="primary" disabled={!runtimeReady}>＋ 新建实例</button>
         </div>
       </header>
       <main className="layout">
         <aside className="sidebar">
+          <h2>运行 APK</h2>
+          <input className="field" placeholder="APK 路径（或拖拽 APK 到窗口）" value={apk}
+            onChange={(e) => setApk(e.target.value)} />
+          <input className="field" placeholder="包名（留空自动识别，需 aapt2）" value={pkg}
+            onChange={(e) => setPkg(e.target.value)} />
+          <button className="primary wide" disabled={busy || !apk} onClick={launch}>
+            {busy ? "启动中…" : "▶ 安装并运行"}</button>
+          {!runtimeReady && <p className="hint">先装 Android CLI：brew install --cask android-cli，
+            droidsim 藏在 ANDROID_CLI_APKSIM=1 开关后，本应用会自动带上。</p>}
           <h2>实例</h2>
-          {instances.length === 0 ? (
-            <div className="empty">
-              <p>暂无实例</p>
-              <p className="hint">未发现 ~/.apksim/run 下的实例目录。装好 droidsim 并启动一个应用后，这里会自动列出。</p>
-            </div>
-          ) : instances.map((i) => (
-            <div className="instance" key={i.id}>
-              <span className={i.has_control_socket ? "dot on" : "dot"} />
-              <div><div>{i.id}</div><div className="hint">{i.run_dir}</div></div>
-            </div>
-          ))}
+          {instances.length === 0
+            ? <div className="empty"><p>暂无实例</p>
+                <p className="hint">运行一个 APK 后，实例会出现在 ~/.apksim/run 下并自动列出。</p></div>
+            : instances.map((i) => (
+              <div key={i.id} className={i.id === selected ? "instance sel" : "instance"}
+                onClick={() => setSelected(i.id)}>
+                <span className={i.has_control_socket ? "dot on" : "dot"} />
+                <div><div>{i.id}</div><div className="hint">{i.run_dir}</div></div>
+              </div>))}
           <h2>环境自检</h2>
           <div className="env">
-            <div>{env.os} / {env.arch}</div>
-            {env.tools.map((t) => (
+            <div>{env ? `${env.os} / ${env.arch}` : "预览模式"}</div>
+            {env?.tools.map((t) => (
               <div key={t.name} className="tool">
                 <span className={t.found ? "dot on" : "dot off"} />
                 {t.name}<span className="hint">{t.path ?? "未找到"}</span>
-              </div>
-            ))}
+              </div>))}
           </div>
         </aside>
         <section className="stage">
           <div className="phone">
-            <div className="phone-screen">
-              <div className="phone-title">伴随窗口模式</div>
-              <p>应用画面由 droidsim 原生窗口呈现，<br/>这里做控制与检查。</p>
-              <p className="hint">Back / Home / 旋转 / 截图 / 热重装<br/>将在契约探针（H1–H9）核实后接通。</p>
-            </div>
+            {shot
+              ? <img ref={imgRef} src={shot} className="shot" onClick={tap} alt="droidsim 画面（点击即触摸）" />
+              : <div className="phone-screen"><div className="phone-title">画面预览</div>
+                  <p>实例运行后这里显示实时截图，<br/>点击画面即发送触摸。</p></div>}
           </div>
           <div className="controls">
-            {["◀ Back", "● Home", "⟳ 旋转", "📷 截图", "⬆ 拖拽 APK 热重装"].map((c) => (
-              <button key={c} disabled={!runtimeReady}>{c}</button>
-            ))}
+            <button disabled={!selected} onClick={() => ctl("back")}>◀ Back</button>
+            <button disabled={!selected} onClick={() => ctl("input key HOME")}>● Home</button>
+            <button disabled={!selected} onClick={() => ctl("rotate right")}>⟳ 旋转</button>
+            <button disabled={!selected} onClick={grab}>📷 截图</button>
+            <label className="check"><input type="checkbox" checked={autoShot}
+              onChange={(e) => setAutoShot(e.target.checked)} /> 自动刷新</label>
+            <button disabled={!selected} onClick={() => ctl("dump-views", true)}>视图树</button>
+            <button disabled={!selected} onClick={() => ctl("logcat -t 200", true)}>logcat</button>
+            <button disabled={!selected} onClick={async () => {
+              await invoke("stop_instance", { instance: selected }).catch(() => {});
+              setShot(""); refresh(); }}>■ 停止</button>
           </div>
+          <div className="controls">
+            <input className="field grow" placeholder="输入文本发送到焦点输入框" value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && text) {
+                ctl(`input text ${JSON.stringify(text)}`); setText(""); } }} />
+            <button disabled={!selected || !text} onClick={() => {
+              ctl(`input text ${JSON.stringify(text)}`); setText(""); }}>发送</button>
+          </div>
+          {panel && <pre className="panel">{panel}</pre>}
         </section>
       </main>
       <footer className="drawer">

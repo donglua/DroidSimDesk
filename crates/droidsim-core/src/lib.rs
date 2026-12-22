@@ -2,7 +2,9 @@
 //! State machine, Safe-ADB guard, instance discovery and environment probe
 //! live here so the shell can be replaced (daemon / GPUI / Rune) later.
 
+pub mod control;
 pub mod discovery;
+pub mod runtime;
 pub mod env_probe;
 pub mod instance;
 pub mod safe_adb;

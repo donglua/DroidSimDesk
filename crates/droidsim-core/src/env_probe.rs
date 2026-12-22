@@ -24,7 +24,7 @@ fn which(name: &str) -> Option<String> {
 }
 
 pub fn probe_environment() -> EnvReport {
-    let tools = ["droidsim", "apksim", "adb"]
+    let tools = ["android", "adb", "aapt2"]
         .iter()
         .map(|name| {
             let path = which(name);
