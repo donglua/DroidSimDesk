@@ -24,11 +24,20 @@ pub fn discover_in(dir: &std::path::Path) -> Vec<DiscoveredInstance> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<_> = entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .map(|e| DiscoveredInstance {
-            id: e.file_name().to_string_lossy().into_owned(),
-            has_control_socket: e.path().join("control.sock").exists(),
-            run_dir: e.path().to_string_lossy().into_owned(),
+        // file_type comes from the dirent on most platforms: no extra stat,
+        // and compute e.path() once instead of per field.
+        .filter(|e| {
+            e.file_type()
+                .map(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()))
+                .unwrap_or(false)
+        })
+        .map(|e| {
+            let path = e.path();
+            DiscoveredInstance {
+                id: e.file_name().to_string_lossy().into_owned(),
+                has_control_socket: path.join("control.sock").exists(),
+                run_dir: path.to_string_lossy().into_owned(),
+            }
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));

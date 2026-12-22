@@ -5,11 +5,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub fn find_tool(name: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
-        .map(|p| p.to_string_lossy().into_owned())
-}
+/// Shared lookup: PATH plus well-known install locations, so a GUI launch
+/// with a minimal PATH still finds the Android CLI / adb / aapt2.
+pub use crate::env_probe::find_tool;
 /// Package name via aapt2/aapt/apkanalyzer when available.
 pub fn apk_package(apk: &str) -> Option<String> {
     for (tool, args) in [("aapt2", vec!["dump","packagename"]), ("aapt", vec!["dump","packagename"]),
