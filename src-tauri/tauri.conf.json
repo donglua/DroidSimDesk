@@ -11,9 +11,24 @@
   },
   "app": {
     "windows": [
-      { "title": "DroidSimDesk", "width": 1280, "height": 800, "minWidth": 960, "minHeight": 600 }
+      {
+        "title": "DroidSimDesk",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 600
+      }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": null
+    }
   },
-  "bundle": { "active": true, "targets": "all", "icon": ["icons/icon.png"] }
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ]
+  }
 }
