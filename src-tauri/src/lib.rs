@@ -12,7 +12,7 @@ impl AppState {
     fn log(&self, msg: impl Into<String>) {
         if let Ok(mut l) = self.log.lock() {
             l.push(msg.into());
-            if l.len() > 500 { l.drain(..l.len()-500); }
+            let excess = l.len().saturating_sub(500); if excess>0 { l.drain(..excess); }
         }
     }
 }
