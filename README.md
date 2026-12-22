@@ -23,6 +23,7 @@ droidsim 是 Google Android CLI 里隐藏的 apksim（`ANDROID_CLI_APKSIM=1 andr
 
 ```bash
 npm install
+python3 scripts/gen-icon.py  # 生成图标（不入仓）
 npm run tauri dev
 cargo test -p droidsim-core
 ```
