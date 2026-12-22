@@ -20,7 +20,7 @@ droidsim 运行时仅 macOS arm64 与 Linux x86_64（Windows 版仅界面预览�
    ```bash
    curl -fsSL https://dl.google.com/android/cli/latest/darwin_arm64/install.sh | bash
    ```
-   Linux x86_64 装对应平台的 Android CLI 包。装完确认 `android --version`
+   Linux x86_64 执行 `curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash`。装完确认 `android --version`
    能输出版本号；首次运行 apksim 会再下载约 600MB droidsim 运行时包。
 2. `adb` 在 PATH 里；包名自动识别需 `aapt2`（没有就手填包名）
 
