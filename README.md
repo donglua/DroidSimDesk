@@ -5,7 +5,7 @@ Tauri v2 + Rust core + React/TypeScript。core 不依赖 Tauri，后续可拆 da
 
 droidsim 是 Google Android CLI 里隐藏的 apksim（`ANDROID_CLI_APKSIM=1 android apksim`）：
 单应用跑在宿主原生进程里，无虚拟机、无系统镜像，约 0.5GB 内存、秒开。
-droidsim 运行时仅 macOS arm64 与 Linux x86_64（Windows 版仅界面预览）；无 Play 服务/系统 UI，定位是「快速看 UI」而非替代模拟器。
+droidsim 运行时仅 macOS arm64 与 Linux x86_64，本应用也只发布这两个平台的包（不提供 Windows 版）；无 Play 服务/系统 UI，定位是「快速看 UI」而非替代模拟器。
 
 ## 能做什么
 
@@ -22,13 +22,12 @@ droidsim 运行时仅 macOS arm64 与 Linux x86_64（Windows 版仅界面预览�
    ```
    Linux x86_64 执行 `curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash`。装完确认 `android --version`
    能输出版本号；首次运行 apksim 会再下载约 600MB droidsim 运行时包。
-2. `adb` 在 PATH 里；包名自动识别需 `aapt2`（没有就手填包名）
+2. `adb` 已安装；包名自动识别需 `aapt2`（没有就手填包名）。应用会自动探测 `~/.local/bin`、Homebrew 与 Android SDK 等常见安装位置，从 Finder 启动也能找到，无需手动配置 PATH
 
 ## 开发
 
 ```bash
 npm install
-python3 scripts/gen-icon.py  # 生成图标（不入仓）
 npm run tauri dev
 cargo test -p droidsim-core
 ```

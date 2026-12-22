@@ -9,7 +9,9 @@
 - Back / Home / 旋转 / 文本输入 / 视图树（dump-views）/ logcat / 停止实例
 - 实例自动发现（`~/.apksim/run/*/control.sock`）、环境自检（android/adb/aapt2）、深浅色切换
 - Rust core 与 Tauri 壳分离：core 不依赖 Tauri，含状态机、Safe-ADB 守卫、control.sock 客户端
-- 三端构建：macOS（arm64 dmg）、Linux（AppImage/deb）、Windows（msi/nsis，界面可运行；droidsim 运行时仅 macOS arm64 / Linux x86_64）
+- 启动与刷新不卡界面：阻塞 I/O 移出主线程，环境自检只在启动与手动「重新检测」时跑，不再每 3 秒轮询
+- Android CLI / adb / aapt2 自动探测常见安装位置（`~/.local/bin`、Homebrew、Android SDK），从 Finder 启动也能找到，无需手动配置 PATH
+- 双平台构建：macOS（arm64 dmg）、Linux x86_64（AppImage/deb/rpm）。droidsim 运行时只支持这两个平台，不提供 Windows 包
 
 已知限制：
 
