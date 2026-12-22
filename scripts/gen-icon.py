@@ -13,3 +13,7 @@ def chunk(t,d):
 png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(raw))+chunk(b"IEND",b"")
 out=os.path.join(os.path.dirname(__file__),"..","src-tauri","icons","icon.png")
 os.makedirs(os.path.dirname(out),exist_ok=True); open(out,"wb").write(png); print(out)
+# Windows .ico wrapping the PNG (256px entry; PNG-in-ICO is supported by tauri-build)
+ico = struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", 0, 0, 0, 0, 1, 32, len(png), 6 + 16) + png
+out_ico = os.path.join(os.path.dirname(out), "icon.ico")
+open(out_ico, "wb").write(ico); print(out_ico)
