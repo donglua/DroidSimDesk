@@ -99,7 +99,11 @@ export default function App() {
             onChange={(e) => setPkg(e.target.value)} />
           <button className="primary wide" disabled={busy || !apk} onClick={launch}>
             {busy ? "启动中…" : "▶ 安装并运行"}</button>
-          {!runtimeReady && <p className="hint">先装 Android CLI：brew install --cask android-cli，
+          {!runtimeReady && <p className="hint">{env?.os === "macos"
+            ? "先装 Android CLI：brew install --cask android-cli。"
+            : env?.os === "windows"
+              ? "Windows 上 droidsim 运行时暂不支持（仅 macOS arm64 / Linux x86_64），界面可预览。"
+              : "先装 Android CLI（Linux 版）并确保 android 在 PATH 里。"}
             droidsim 藏在 ANDROID_CLI_APKSIM=1 开关后，本应用会自动带上。</p>}
           <h2>实例</h2>
           {instances.length === 0
@@ -133,6 +137,8 @@ export default function App() {
             <button disabled={!selected} onClick={() => ctl("input key HOME")}>● Home</button>
             <button disabled={!selected} onClick={() => ctl("rotate right")}>⟳ 旋转</button>
             <button disabled={!selected} onClick={grab}>📷 截图</button>
+            <button disabled={!shot} onClick={() => { const a = document.createElement("a");
+              a.href = shot; a.download = `droidsimdesk-${selected}.png`; a.click(); }}>保存截图</button>
             <label className="check"><input type="checkbox" checked={autoShot}
               onChange={(e) => setAutoShot(e.target.checked)} /> 自动刷新</label>
             <button disabled={!selected} onClick={() => ctl("dump-views", true)}>视图树</button>

@@ -1,0 +1,50 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            args: --target aarch64-apple-darwin
+            rust-target: aarch64-apple-darwin
+          - os: ubuntu-22.04
+            args: ""
+            rust-target: ""
+          - os: windows-latest
+            args: ""
+            rust-target: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux deps
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust-target }}
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-audit --no-fund
+      - run: python3 scripts/gen-icon.py
+      - run: cargo test -p droidsim-core
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: DroidSimDesk ${{ github.ref_name }}
+          releaseBody: |
+            首个可用版本。亮点、下载与已知限制见 CHANGELOG.md 对应版本条目。
+            macOS arm64 dmg / Linux AppImage+deb / Windows msi+nsis（Windows 仅界面，droidsim 运行时仅 macOS arm64 与 Linux x86_64）。
+            前置：Android CLI + adb 在 PATH，包名自动识别需 aapt2。
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

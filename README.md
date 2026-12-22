@@ -5,7 +5,7 @@ Tauri v2 + Rust core + React/TypeScript。core 不依赖 Tauri，后续可拆 da
 
 droidsim 是 Google Android CLI 里隐藏的 apksim（`ANDROID_CLI_APKSIM=1 android apksim`）：
 单应用跑在宿主原生进程里，无虚拟机、无系统镜像，约 0.5GB 内存、秒开。
-仅 macOS arm64 与 Linux x86_64；无 Play 服务/系统 UI，定位是「快速看 UI」而非替代模拟器。
+droidsim 运行时仅 macOS arm64 与 Linux x86_64（Windows 版仅界面预览）；无 Play 服务/系统 UI，定位是「快速看 UI」而非替代模拟器。
 
 ## 能做什么
 
