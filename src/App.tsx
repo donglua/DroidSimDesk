@@ -21,16 +21,35 @@ export default function App() {
   const [panel, setPanel] = useState("");
   const imgRef = useRef<HTMLImageElement>(null);
 
+  const envInFlight = useRef(false);
+  const refreshInFlight = useRef(false);
+  const grabInFlight = useRef(false);
+
+  // Environment probe is comparatively expensive and rarely changes: run it
+  // once at startup (and on demand via 重新检测), not on every poll tick.
+  const refreshEnv = useCallback(async () => {
+    if (envInFlight.current) return;
+    envInFlight.current = true;
+    try { setEnv(await invoke<EnvReport>("env_report")); }
+    catch { /* preview mode */ }
+    finally { envInFlight.current = false; }
+  }, []);
+
   const refresh = useCallback(async () => {
+    if (refreshInFlight.current) return;
+    refreshInFlight.current = true;
     try {
-      const [e, i, l] = await Promise.all([
-        invoke<EnvReport>("env_report"), invoke<Instance[]>("list_instances"),
-        invoke<string[]>("app_log")]);
-      setEnv(e); setInstances(i); setLog(l);
+      const [i, l] = await Promise.all([
+        invoke<Instance[]>("list_instances"), invoke<string[]>("app_log")]);
+      setInstances(i); setLog(l);
       setSelected((s) => s || i.find((x) => x.has_control_socket)?.id || i[0]?.id || "");
     } catch { /* preview mode */ }
+    finally { refreshInFlight.current = false; }
   }, []);
-  useEffect(() => { refresh(); const t = setInterval(refresh, 3000); return () => clearInterval(t); }, [refresh]);
+  useEffect(() => {
+    refreshEnv(); refresh();
+    const t = setInterval(refresh, 3000); return () => clearInterval(t);
+  }, [refresh, refreshEnv]);
 
   useEffect(() => {
     let un: (() => void) | undefined;
@@ -44,8 +63,11 @@ export default function App() {
   }, []);
 
   const grab = useCallback(async () => {
-    if (!selected) return;
-    try { setShot(await invoke<string>("screenshot", { instance: selected })); } catch { /* not running */ }
+    if (!selected || grabInFlight.current) return;
+    grabInFlight.current = true;
+    try { setShot(await invoke<string>("screenshot", { instance: selected })); }
+    catch { /* not running */ }
+    finally { grabInFlight.current = false; }
   }, [selected]);
   useEffect(() => {
     grab();
@@ -103,7 +125,7 @@ export default function App() {
             ? "先装 Android CLI：curl -fsSL https://dl.google.com/android/cli/latest/darwin_arm64/install.sh | bash"
             : env?.os === "windows"
               ? "Windows 上 droidsim 运行时暂不支持（仅 macOS arm64 / Linux x86_64），界面可预览。"
-              : "先装 Android CLI（Linux 版）并确保 android 在 PATH 里。"}
+              : "先装 Android CLI（Linux 版）；装好后点「重新检测」，无需手动配置 PATH。"}
             droidsim 藏在 ANDROID_CLI_APKSIM=1 开关后，本应用会自动带上。</p>}
           <h2>实例</h2>
           {instances.length === 0
@@ -115,7 +137,7 @@ export default function App() {
                 <span className={i.has_control_socket ? "dot on" : "dot"} />
                 <div><div>{i.id}</div><div className="hint">{i.run_dir}</div></div>
               </div>))}
-          <h2>环境自检</h2>
+          <h2>环境自检 <button onClick={refreshEnv}>重新检测</button></h2>
           <div className="env">
             <div>{env ? `${env.os} / ${env.arch}` : "预览模式"}</div>
             {env?.tools.map((t) => (
