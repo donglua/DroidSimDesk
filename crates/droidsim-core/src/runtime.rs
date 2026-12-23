@@ -67,6 +67,120 @@ pub fn parse_resolve_component(output: &str, package: &str) -> Option<String> {
         } else { None }
     })
 }
+/// Normalize a manifest activity name into `pkg/activity` form.
+pub fn normalize_component(package: &str, activity: &str) -> Option<String> {
+    let activity = activity.trim();
+    if activity.is_empty() || activity.contains(char::is_whitespace) { return None; }
+    if let Some((pkg, act)) = activity.split_once('/') {
+        return (pkg == package && !act.is_empty()).then(|| activity.to_string());
+    }
+    if activity.starts_with('.') {
+        // Expand to the fully-qualified form so `.Main` and `pkg.Main`
+        // from different sources de-duplicate to one candidate.
+        Some(format!("{package}/{package}{activity}"))
+    } else if activity.contains('.') {
+        Some(format!("{package}/{activity}"))
+    } else {
+        Some(format!("{package}/.{activity}"))
+    }
+}
+/// `aapt2 dump badging` launchable activity (may be an activity-alias).
+pub fn parse_launchable_activity(badging: &str, package: &str) -> Option<String> {
+    badging.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("launchable-activity:")?;
+        let name = rest.split("name='").nth(1)?.split('\'').next()?;
+        normalize_component(package, name)
+    })
+}
+/// MAIN/LAUNCHER entry from `aapt2 dump xmltree <apk> AndroidManifest.xml`.
+/// For an activity-alias this returns the real targetActivity, which stays
+/// startable even when apksim's PackageManager cannot resolve the alias
+/// (disabled alias / icon-switching apps); a plain activity returns itself.
+/// LAUNCHER entries win over MAIN-only ones.
+pub fn parse_manifest_launcher(xmltree: &str, package: &str) -> Option<String> {
+    #[derive(Default)]
+    struct Entry { indent: usize, name: Option<String>, target: Option<String>,
+                   main: bool, launcher: bool }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut cur: Option<Entry> = None;
+    for raw in xmltree.lines() {
+        let indent = raw.len() - raw.trim_start().len();
+        let line = raw.trim();
+        if let Some(elem) = line.strip_prefix("E: ") {
+            let elem = elem.split_whitespace().next().unwrap_or("");
+            if matches!(elem, "activity" | "activity-alias") {
+                if let Some(e) = cur.take() { entries.push(e); }
+                cur = Some(Entry { indent, ..Default::default() });
+            } else if cur.as_ref().is_some_and(|e| indent <= e.indent) {
+                if let Some(e) = cur.take() { entries.push(e); }
+            }
+            continue;
+        }
+        let Some(entry) = cur.as_mut() else { continue };
+        let Some(attr) = line.strip_prefix("A: ") else { continue };
+        let Some(value) = attr.split("=\"").nth(1).and_then(|v| v.split('"').next())
+        else { continue };
+        // aapt prints `android:name(...)`, aapt2 the full namespace URL
+        // `http://schemas.android.com/apk/res/android:name(...)`.
+        if attr.contains(":targetActivity(") || attr.starts_with("android:targetActivity") {
+            entry.target = Some(value.to_string());
+        } else if attr.contains(":name(") || attr.starts_with("android:name") {
+            match value {
+                "android.intent.action.MAIN" => entry.main = true,
+                "android.intent.category.LAUNCHER" => entry.launcher = true,
+                _ if entry.name.is_none() && !value.starts_with("android.intent.") => {
+                    entry.name = Some(value.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(e) = cur.take() { entries.push(e); }
+    let pick = |want_launcher: bool| entries.iter()
+        .find(|e| e.main && (!want_launcher || e.launcher))
+        .and_then(|e| e.target.as_deref().or(e.name.as_deref()))
+        .and_then(|a| normalize_component(package, a));
+    pick(true).or_else(|| pick(false))
+}
+/// Ordered, de-duplicated launch candidates from every source we have.
+pub fn launch_candidates(sources: Vec<Option<String>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in sources.into_iter().flatten() {
+        if !out.contains(&c) { out.push(c); }
+    }
+    out
+}
+/// Entry components parsed locally from the APK with aapt2/aapt, independent
+/// of the instance's PackageManager: badging launchable (alias) first, then
+/// the manifest target behind it. This mirrors `android apksim -- <apk>`,
+/// which opens packages whose launcher the in-instance resolver rejects.
+pub fn apk_local_components(apk: &str, package: &str) -> Vec<String> {
+    let mut badging = None;
+    let mut manifest = None;
+    for tool in ["aapt2", "aapt"] {
+        let Some(bin) = find_tool(tool) else { continue };
+        if badging.is_none() {
+            if let Ok(out) = Command::new(&bin).args(["dump", "badging", apk]).output() {
+                badging = parse_launchable_activity(
+                    &String::from_utf8_lossy(&out.stdout), package);
+            }
+        }
+        if manifest.is_none() {
+            // aapt2 wants --file, legacy aapt takes positional args.
+            let args: Vec<&str> = if tool == "aapt2" {
+                vec!["dump", "xmltree", "--file", "AndroidManifest.xml", apk]
+            } else {
+                vec!["dump", "xmltree", apk, "AndroidManifest.xml"]
+            };
+            if let Ok(out) = Command::new(&bin).args(&args).output() {
+                manifest = parse_manifest_launcher(
+                    &String::from_utf8_lossy(&out.stdout), package);
+            }
+        }
+        if badging.is_some() && manifest.is_some() { break; }
+    }
+    launch_candidates(vec![badging, manifest])
+}
 /// `adb install` and `am start` print failures to stdout and may still exit
 /// 0, so exit status alone cannot decide success; inspect the text.
 pub fn check_install_output(output: &str) -> Result<(), String> {
@@ -188,41 +302,54 @@ pub fn install_and_launch(port: u16, instance: &str, apk: &str, package: &str) -
         std::thread::sleep(Duration::from_millis(400));
     }
     let mut failures: Vec<String> = Vec::new();
-    let mut attempt = |args: &[&str]| -> Option<String> {
-        match try_start(port, args) {
-            Ok(out) => Some(out),
-            Err(e) => { failures.push(e); None }
-        }
-    };
-    if let Some(c) = &component {
-        if let Some(out) = attempt(&["shell","am","start","-W","-n",c]) {
-            return Ok(format!("{installed}\n{out}"));
-        }
-    }
-    // No LAUNCHER category, alias not resolved, or the LAUNCHER component
-    // failed to start: a MAIN-only entry is still the app's front door.
+    // Candidate entries from every source, in order: in-instance resolve,
+    // then components parsed locally from the APK (badging alias + manifest
+    // target), then MAIN-only resolve. Resolve failing is not fatal: apps
+    // whose launcher is a disabled activity-alias (icon switching) resolve
+    // to nothing in apksim yet open fine via `android apksim -- <apk>`,
+    // which reads the manifest itself; so do we.
     let main_only = resolve_component(port, package, false);
-    if let Some(c) = main_only_fallback(component.as_deref(), main_only.as_deref()) {
-        if let Some(out) = attempt(&["shell","am","start","-W","-n",c]) {
-            return Ok(format!("{installed}\n{out}"));
+    let mut sources = vec![component.clone()];
+    sources.extend(apk_local_components(apk, package).into_iter().map(Some));
+    sources.push(main_only_fallback(component.as_deref(), main_only.as_deref())
+        .map(str::to_string));
+    for c in launch_candidates(sources) {
+        match try_start(port, &["shell","am","start","-W","-n",&c]) {
+            Ok(out) => return Ok(format!("{installed}\n{out}")),
+            Err(e) => failures.push(e),
+        }
+        // adb shell may be refused for a disabled alias or a non-exported
+        // target behind it; the control socket runs inside the runtime
+        // with higher privilege, like the direct apksim launch path.
+        match crate::control::control(instance, &format!("am start -n {c}")) {
+            Ok(reply) => {
+                let text = String::from_utf8_lossy(&reply).trim().to_string();
+                if launch_output_error(&text).is_none() {
+                    return Ok(format!("{installed}\n{text}"));
+                }
+                failures.push(text);
+            }
+            Err(e) => failures.push(e),
         }
     }
     // Intent start covers runtimes where `cmd package` is unavailable but
     // PackageManager itself resolves fine; monkey is the last resort.
-    if let Some(out) = attempt(&["shell","am","start","-W","-a","android.intent.action.MAIN",
+    match try_start(port, &["shell","am","start","-W","-a","android.intent.action.MAIN",
             "-c","android.intent.category.LAUNCHER","-p",package]) {
-        return Ok(format!("{installed}\n{out}"));
+        Ok(out) => return Ok(format!("{installed}\n{out}")),
+        Err(e) => failures.push(e),
     }
-    if let Some(out) = attempt(&["shell","monkey","-p",package,
+    match try_start(port, &["shell","monkey","-p",package,
             "-c","android.intent.category.LAUNCHER","1"]) {
-        if out.contains("Events injected") {
+        Ok(out) if out.contains("Events injected") => {
             return Ok(format!("{installed}\n{out}"));
         }
-        failures.push(out);
+        Ok(out) => failures.push(out),
+        Err(e) => failures.push(e),
     }
     Err(format!(
-        "APK 已安装，但找不到可启动的入口（{package} 没有可解析的 MAIN/LAUNCHER activity）：\
-         可能该包没有桌面入口、launcher 是被禁用的 activity-alias，或 apksim 的 PackageManager 解析与真机不同。\
+        "APK 已安装，但所有启动方式都失败（{package} 的 MAIN/LAUNCHER 入口经实例解析、\
+         本地 manifest 解析与直启均未成功）：可能该包没有桌面入口，或入口 activity 未导出且被禁用。\
          请确认这是可直接打开的完整 APK 后重试。原始输出：{}",
         failures.join(" | ")))
 }
@@ -289,6 +416,30 @@ mod tests {
         // Same component already failed: no duplicate attempt.
         assert_eq!(main_only_fallback(Some("a.b/.Main"), Some("a.b/.Main")), None);
         assert_eq!(main_only_fallback(Some("a.b/.Launcher"), None), None);
+    }
+    #[test] fn parses_badging_launchable_alias() {
+        let out = "package: name='cn.jingzhuan.stock' versionCode='70110000'\n\
+                   launchable-activity: name='cn.jingzhuan.stock.SplashAlias'  label='' icon=''";
+        assert_eq!(parse_launchable_activity(out, "cn.jingzhuan.stock").as_deref(),
+                   Some("cn.jingzhuan.stock/cn.jingzhuan.stock.SplashAlias"));
+        assert_eq!(parse_launchable_activity("package: name='a.b'", "a.b"), None);
+        assert_eq!(normalize_component("a.b", ".Main").as_deref(), Some("a.b/a.b.Main"));
+        assert_eq!(normalize_component("a.b", "Main").as_deref(), Some("a.b/.Main"));
+        assert_eq!(normalize_component("a.b", "com.other/.Main"), None);
+    }
+    #[test] fn manifest_alias_resolves_to_target() {
+        // Disabled-alias shape: resolver finds nothing, manifest still names
+        // the real activity behind the alias.
+        let xml = "\
+  E: manifest (line=2)\n    A: package=\"cn.jingzhuan.stock\" (Raw: \"cn.jingzhuan.stock\")\n    E: application (line=10)\n      E: activity (line=12)\n        A: android:name(0x01010003)=\"cn.jingzhuan.stock.SettingsActivity\" (Raw: \"cn.jingzhuan.stock.SettingsActivity\")\n      E: activity-alias (line=20)\n        A: android:name(0x01010003)=\"cn.jingzhuan.stock.SplashAlias\" (Raw: \"cn.jingzhuan.stock.SplashAlias\")\n        A: http://schemas.android.com/apk/res/android:targetActivity(0x01010202)=\"cn.jingzhuan.stock.SplashActivity\" (Raw: \"cn.jingzhuan.stock.SplashActivity\")\n        A: android:enabled(0x0101000e)=false\n        E: intent-filter (line=24)\n          E: action (line=25)\n            A: android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")\n          E: category (line=26)\n            A: android:name(0x01010003)=\"android.intent.category.LAUNCHER\" (Raw: \"android.intent.category.LAUNCHER\")\n      E: activity (line=30)\n        A: android:name(0x01010003)=\".MainActivity\" (Raw: \".MainActivity\")\n        E: intent-filter (line=31)\n          E: action (line=32)\n            A: android:name(0x01010003)=\"android.intent.action.MAIN\" (Raw: \"android.intent.action.MAIN\")";
+        assert_eq!(parse_manifest_launcher(xml, "cn.jingzhuan.stock").as_deref(),
+                   Some("cn.jingzhuan.stock/cn.jingzhuan.stock.SplashActivity"));
+        assert_eq!(parse_manifest_launcher("", "a.b"), None);
+    }
+    #[test] fn launch_candidates_dedupe_in_order() {
+        let got = launch_candidates(vec![None, Some("a.b/.Alias".into()),
+            Some("a.b/.Alias".into()), Some("a.b/.Main".into()), None]);
+        assert_eq!(got, vec!["a.b/.Alias".to_string(), "a.b/.Main".to_string()]);
     }
     #[test] fn install_failure_extra_mappings() {
         for (code, hint) in [
