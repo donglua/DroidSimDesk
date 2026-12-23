@@ -86,15 +86,42 @@ fn map_install_failure(output: &str) -> String {
         "实例存储空间不足"
     } else if output.contains("MISSING_SPLIT") || output.contains("INVALID_APK") || output.contains("PARSE_FAILED") {
         "APK 不完整或不是可直接安装的单包（split 包需合并后再装）"
+    } else if output.contains("INSTALL_FAILED_TEST_ONLY") {
+        "这是 testOnly 的测试包，普通安装被拒绝，需用带 -t 的方式安装或换正式包"
+    } else if output.contains("USER_RESTRICTED") {
+        "当前用户被限制安装应用（多用户/受限配置），请换主用户或解除限制后重试"
+    } else if output.contains("SHARED_USER_INCOMPATIBLE") {
+        "APK 的 sharedUserId 与已装应用不兼容，先卸载冲突应用或换包"
+    } else if output.contains("CONFLICTING_PROVIDER") {
+        "APK 的 ContentProvider authority 与已装应用冲突，先卸载冲突应用或换包"
     } else { "安装未成功" };
     format!("APK 安装失败：{hint}。原始输出：{}", output.trim())
 }
-/// Failure marker in `am start` / `monkey` output, if any.
+/// Failure marker in `am start` / `monkey` output, if any. Empty output is
+/// NOT a failure: a normal apksim start can be silent.
 pub fn launch_output_error(output: &str) -> Option<String> {
     let failed = output.contains("Error:") || output.contains("unable to resolve Intent")
         || output.contains("Exception occurred") || output.contains("does not exist")
-        || output.contains("No activities found to run") || output.contains("monkey aborted");
+        || output.contains("No activities found to run") || output.contains("monkey aborted")
+        || output.contains("SecurityException") || output.contains("Permission Denial")
+        || output.contains("Status: timeout") || output.contains("Unknown command");
     failed.then(|| output.trim().to_string())
+}
+/// `pm path` itself unavailable in this runtime (unknown command / no pm),
+/// as opposed to the device being offline or unauthorized. Only the former
+/// may skip the registration check; anything else is a real connection
+/// problem and must surface instead of degrading into "no entry found".
+pub fn pm_path_unavailable(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("unknown command") || e.contains("pm: not found")
+        || e.contains("pm: inaccessible or not found")
+}
+/// MAIN-only fallback component after the LAUNCHER attempt did not start.
+/// Runs whether or not a LAUNCHER component resolved (its start may have
+/// failed); skipped only when it resolves to the very component that just
+/// failed, to avoid a duplicate attempt.
+pub fn main_only_fallback<'a>(launcher: Option<&str>, main_only: Option<&'a str>) -> Option<&'a str> {
+    main_only.filter(|c| Some(*c) != launcher)
 }
 fn resolve_component(port: u16, package: &str, launcher: bool) -> Option<String> {
     let mut args = vec!["shell","cmd","package","resolve-activity","--brief",
@@ -120,15 +147,20 @@ pub fn install_and_launch(port: u16, instance: &str, apk: &str, package: &str) -
     check_install_output(&installed)?;
     // Confirm the package actually registered; an empty `pm path` means the
     // install did not take effect, and starting would only fail later with
-    // a raw "unable to resolve Intent". A pm error (unsupported in some
-    // runtimes) is not proof of absence, so only empty success is fatal.
+    // a raw "unable to resolve Intent". Only pm itself being unavailable
+    // (unknown command in some runtimes) may skip this check; a connection
+    // error (device offline/unauthorized) is fatal, otherwise resolve would
+    // run against a dead instance and misreport "no entry found".
     for attempt in 0..5 {
         match adb(port, &["shell","pm","path",package]) {
             Ok(p) if p.contains("package:") => break,
             Ok(_) if attempt == 4 => return Err(format!(
                 "APK 显示安装成功，但实例里查不到包 {package}，安装未生效；请确认包名与 APK 一致，或停止实例后重试")),
             Ok(_) => std::thread::sleep(Duration::from_millis(400)),
-            Err(_) => break,
+            Err(e) if pm_path_unavailable(&e) => break,
+            Err(e) if attempt == 4 => return Err(format!(
+                "实例连接异常，无法确认包 {package} 是否安装成功，请确认实例仍在运行后重试。原始输出：{}", e.trim())),
+            Err(_) => std::thread::sleep(Duration::from_millis(400)),
         }
     }
     // Ordered launch attempts, each checked by output text. Registration can
@@ -151,13 +183,12 @@ pub fn install_and_launch(port: u16, instance: &str, apk: &str, package: &str) -
             return Ok(format!("{installed}\n{out}"));
         }
     }
-    // No LAUNCHER category (or alias not resolved): a MAIN-only entry is
-    // still the app's front door.
-    if component.is_none() {
-        if let Some(c) = resolve_component(port, package, false) {
-            if let Some(out) = attempt(&["shell","am","start","-W","-n",&c]) {
-                return Ok(format!("{installed}\n{out}"));
-            }
+    // No LAUNCHER category, alias not resolved, or the LAUNCHER component
+    // failed to start: a MAIN-only entry is still the app's front door.
+    let main_only = resolve_component(port, package, false);
+    if let Some(c) = main_only_fallback(component.as_deref(), main_only.as_deref()) {
+        if let Some(out) = attempt(&["shell","am","start","-W","-n",c]) {
+            return Ok(format!("{installed}\n{out}"));
         }
     }
     // Intent start covers runtimes where `cmd package` is unavailable but
@@ -206,5 +237,43 @@ mod tests {
         assert!(launch_output_error(out).is_some());
         assert!(launch_output_error("Status: ok\nComplete").is_none());
         assert!(launch_output_error("** No activities found to run, monkey aborted.").is_some());
+        // Silent empty output is a normal apksim start, not a failure.
+        assert!(launch_output_error("").is_none());
+    }
+    #[test] fn am_start_explicit_failure_markers() {
+        for out in [
+            "java.lang.SecurityException: Permission Denial: starting Intent",
+            "Permission Denial: not allowed to send broadcast",
+            "Status: timeout",
+            "Unknown command: start",
+        ] { assert!(launch_output_error(out).is_some(), "{out}"); }
+    }
+    #[test] fn pm_path_offline_is_not_unavailable() {
+        assert!(!pm_path_unavailable("error: device offline"));
+        assert!(!pm_path_unavailable("error: device unauthorized"));
+        assert!(!pm_path_unavailable("error: no devices/emulators found"));
+        assert!(pm_path_unavailable("Unknown command: path"));
+        assert!(pm_path_unavailable("/system/bin/sh: pm: not found"));
+    }
+    #[test] fn main_only_fallback_after_launcher_failure() {
+        // LAUNCHER resolved but failed to start: still try MAIN-only.
+        assert_eq!(main_only_fallback(Some("a.b/.Launcher"), Some("a.b/.Main")),
+                   Some("a.b/.Main"));
+        // No LAUNCHER at all: same fallback.
+        assert_eq!(main_only_fallback(None, Some("a.b/.Main")), Some("a.b/.Main"));
+        // Same component already failed: no duplicate attempt.
+        assert_eq!(main_only_fallback(Some("a.b/.Main"), Some("a.b/.Main")), None);
+        assert_eq!(main_only_fallback(Some("a.b/.Launcher"), None), None);
+    }
+    #[test] fn install_failure_extra_mappings() {
+        for (code, hint) in [
+            ("INSTALL_FAILED_TEST_ONLY", "testOnly"),
+            ("INSTALL_FAILED_USER_RESTRICTED", "限制安装"),
+            ("INSTALL_FAILED_SHARED_USER_INCOMPATIBLE", "sharedUserId"),
+            ("INSTALL_FAILED_CONFLICTING_PROVIDER", "authority"),
+        ] {
+            let e = check_install_output(&format!("Failure [{code}]")).unwrap_err();
+            assert!(e.contains(hint), "{code}: {e}");
+        }
     }
 }

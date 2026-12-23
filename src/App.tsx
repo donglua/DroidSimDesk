@@ -45,13 +45,15 @@ type Frame = { w: number; h: number; at: string; black: boolean };
 // "instance not running" (leftover run dir), whatever the backend phrasing.
 const friendlyError = (e: unknown) => {
   const m = String(e);
+  // Keep a trimmed raw summary so a mapped message stays diagnosable.
+  const raw = m.trim().replace(/\s+/g, " ").slice(0, 200);
   if (/权限不足|Permission denied|EACCES/i.test(m)) return m;
   if (/不是有效的 Unix Socket|符号链接/i.test(m)) return m;
   if (/超时|Timed out/i.test(m)) return m;
   if (/unable to resolve Intent/i.test(m))
-    return "APK 已安装但找不到可启动的入口（无 MAIN/LAUNCHER activity），请确认这是可直接打开的完整 APK 后重试";
+    return `APK 已安装但找不到可启动的入口（无 MAIN/LAUNCHER activity），请确认这是可直接打开的完整 APK 后重试。原始摘要：${raw}`;
   return /os error 2|No such file|instance not running/i.test(m)
-    ? "实例未运行：先在左侧填 APK 路径点「安装并运行」，或清理残留实例目录"
+    ? `实例未运行：先在左侧填 APK 路径点「安装并运行」，或清理残留实例目录。原始摘要：${raw}`
     : m;
 };
 
