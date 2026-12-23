@@ -70,7 +70,23 @@ pub fn parse_resolve_component(output: &str, package: &str) -> Option<String> {
 /// `adb install` and `am start` print failures to stdout and may still exit
 /// 0, so exit status alone cannot decide success; inspect the text.
 pub fn check_install_output(output: &str) -> Result<(), String> {
-    if output.lines().any(|l| l.trim() == "Success") { return Ok(()); }
+    let mut has_success = false;
+    let mut has_failure = false;
+    for raw in output.lines() {
+        let line = raw.trim();
+        let tail = line
+            .strip_prefix("Performing Streamed Install")
+            .map(str::trim_start)
+            .unwrap_or(line);
+        if line.starts_with("Failure") || line.starts_with("Error:")
+            || tail.starts_with("Failure") || tail.starts_with("Error:")
+        {
+            has_failure = true;
+        } else if tail == "Success" || tail.starts_with("Success:") {
+            has_success = true;
+        }
+    }
+    if has_success && !has_failure { return Ok(()); }
     Err(map_install_failure(output))
 }
 fn map_install_failure(output: &str) -> String {
@@ -228,8 +244,17 @@ mod tests {
     }
     #[test] fn install_output_checked_by_text() {
         assert!(check_install_output("Performing Streamed Install\nSuccess").is_ok());
+        assert!(check_install_output("Performing Streamed Install\nSuccess: cn.jingzhuan.stock uid=10000 versionCode=70110000 path=/data/app/cn.jingzhuan.stock-abc/base.apk").is_ok());
+        assert!(check_install_output("Performing Streamed Install Success: cn.jingzhuan.stock uid=10000 versionCode=70110000 path=/data/app/cn.jingzhuan.stock-abc/base.apk").is_ok());
+        assert!(check_install_output("Performing Streamed Install Success").is_ok());
         let e = check_install_output("Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries]").unwrap_err();
         assert!(e.contains("架构"), "{e}");
+        assert!(check_install_output("Performing Streamed Install Failure [INSTALL_FAILED_VERSION_DOWNGRADE]").is_err());
+        assert!(check_install_output("Error: failed to parse APK").is_err());
+        assert!(check_install_output("Not Success").is_err());
+        assert!(check_install_output("Success rate: 0%").is_err());
+        assert!(check_install_output("Success: partial\nFailure [INSTALL_FAILED_ABORTED]").is_err());
+        assert!(check_install_output("Error: aborted\nSuccess: partial").is_err());
         assert!(check_install_output("").is_err());
     }
     #[test] fn am_start_error_detected_despite_exit_zero() {
