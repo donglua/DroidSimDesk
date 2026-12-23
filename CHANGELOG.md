@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- 启动更可靠：安装结果按输出校验（失败先报错、不再继续启动并甩原始英文错误），安装后确认包已注册，launcher 入口依次用 resolve-activity 显式组件、MAIN 入口、Intent、monkey 启动，每步按输出判定成败；找不到入口时给出中文可操作提示
+
 ## v0.1.0 — 2026-12-23
 
 首个可用版本。

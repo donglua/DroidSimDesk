@@ -55,28 +55,156 @@ pub fn wait_adb(port: u16, secs: u64) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(500));
     }
 }
+/// Parse `cmd package resolve-activity --brief` output into a component.
+/// Brief output is a priority line plus `pkg/activity`; no match prints
+/// `No activity found`. Only accept a component for the expected package,
+/// so a stray line can never launch some other app.
+pub fn parse_resolve_component(output: &str, package: &str) -> Option<String> {
+    output.lines().map(str::trim).find_map(|line| {
+        let (pkg, activity) = line.split_once('/')?;
+        if pkg == package && !activity.is_empty() && !activity.contains(char::is_whitespace) {
+            Some(line.to_string())
+        } else { None }
+    })
+}
+/// `adb install` and `am start` print failures to stdout and may still exit
+/// 0, so exit status alone cannot decide success; inspect the text.
+pub fn check_install_output(output: &str) -> Result<(), String> {
+    if output.lines().any(|l| l.trim() == "Success") { return Ok(()); }
+    Err(map_install_failure(output))
+}
+fn map_install_failure(output: &str) -> String {
+    let hint = if output.contains("NO_MATCHING_ABIS") {
+        "APK 的 native 库架构与 apksim 运行时不匹配（常见于只有 arm 库的包）"
+    } else if output.contains("OLDER_SDK") {
+        "APK 的 minSdk 高于 apksim 运行时版本"
+    } else if output.contains("UPDATE_INCOMPATIBLE") || output.contains("INCONSISTENT_CERTIFICATES") {
+        "与实例里已装的同包名应用签名不一致，先停止实例清理后重装"
+    } else if output.contains("VERSION_DOWNGRADE") {
+        "APK 版本比实例里已装的低，不允许降级覆盖"
+    } else if output.contains("INSUFFICIENT_STORAGE") {
+        "实例存储空间不足"
+    } else if output.contains("MISSING_SPLIT") || output.contains("INVALID_APK") || output.contains("PARSE_FAILED") {
+        "APK 不完整或不是可直接安装的单包（split 包需合并后再装）"
+    } else { "安装未成功" };
+    format!("APK 安装失败：{hint}。原始输出：{}", output.trim())
+}
+/// Failure marker in `am start` / `monkey` output, if any.
+pub fn launch_output_error(output: &str) -> Option<String> {
+    let failed = output.contains("Error:") || output.contains("unable to resolve Intent")
+        || output.contains("Exception occurred") || output.contains("does not exist")
+        || output.contains("No activities found to run") || output.contains("monkey aborted");
+    failed.then(|| output.trim().to_string())
+}
+fn resolve_component(port: u16, package: &str, launcher: bool) -> Option<String> {
+    let mut args = vec!["shell","cmd","package","resolve-activity","--brief",
+        "-a","android.intent.action.MAIN"];
+    if launcher { args.extend(["-c","android.intent.category.LAUNCHER"]); }
+    args.push(package);
+    let out = adb(port, &args).ok()?;
+    parse_resolve_component(&out, package)
+}
+fn try_start(port: u16, args: &[&str]) -> Result<String, String> {
+    let out = adb(port, args)?;
+    match launch_output_error(&out) { Some(e) => Err(e), None => Ok(out) }
+}
 /// Install (stopping a running app first via socket to dodge the ~30s adb
-/// force-stop stall) and launch the launcher activity.
+/// force-stop stall) and launch the launcher activity. This is the single
+/// install/start path: first launch, hot reinstall and restart of a live
+/// instance all go through here.
 pub fn install_and_launch(port: u16, instance: &str, apk: &str, package: &str) -> Result<String, String> {
     if !Path::new(apk).is_file() { return Err(format!("APK 不存在：{apk}")); }
     let _ = crate::control::control(instance, &format!("am force-stop {package}"));
-    let installed = adb(port, &["install","-r",apk])?;
-    // Resolve launcher activity; fall back to monkey-style MAIN intent start.
-    let resolved = adb(port, &["shell","cmd","package","resolve-activity","--brief",
-        "-a","android.intent.action.MAIN","-c","android.intent.category.LAUNCHER",package])
-        .unwrap_or_default();
-    let component = resolved.lines().last().unwrap_or("").trim().to_string();
-    let started = if component.contains('/') {
-        adb(port, &["shell","am","start","-W","-n",&component])?
-    } else {
-        adb(port, &["shell","am","start","-W","-a","android.intent.action.MAIN",
-                    "-c","android.intent.category.LAUNCHER","-p",package])?
+    let installed = adb(port, &["install","-r",apk])
+        .map_err(|e| map_install_failure(&e))?;
+    check_install_output(&installed)?;
+    // Confirm the package actually registered; an empty `pm path` means the
+    // install did not take effect, and starting would only fail later with
+    // a raw "unable to resolve Intent". A pm error (unsupported in some
+    // runtimes) is not proof of absence, so only empty success is fatal.
+    for attempt in 0..5 {
+        match adb(port, &["shell","pm","path",package]) {
+            Ok(p) if p.contains("package:") => break,
+            Ok(_) if attempt == 4 => return Err(format!(
+                "APK 显示安装成功，但实例里查不到包 {package}，安装未生效；请确认包名与 APK 一致，或停止实例后重试")),
+            Ok(_) => std::thread::sleep(Duration::from_millis(400)),
+            Err(_) => break,
+        }
+    }
+    // Ordered launch attempts, each checked by output text. Registration can
+    // lag install by a beat, so resolve gets a few tries before fallbacks.
+    let mut component = None;
+    for attempt in 0..4 {
+        component = resolve_component(port, package, true);
+        if component.is_some() || attempt == 3 { break; }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let mut failures: Vec<String> = Vec::new();
+    let mut attempt = |args: &[&str]| -> Option<String> {
+        match try_start(port, args) {
+            Ok(out) => Some(out),
+            Err(e) => { failures.push(e); None }
+        }
     };
-    Ok(format!("{installed}\n{started}"))
+    if let Some(c) = &component {
+        if let Some(out) = attempt(&["shell","am","start","-W","-n",c]) {
+            return Ok(format!("{installed}\n{out}"));
+        }
+    }
+    // No LAUNCHER category (or alias not resolved): a MAIN-only entry is
+    // still the app's front door.
+    if component.is_none() {
+        if let Some(c) = resolve_component(port, package, false) {
+            if let Some(out) = attempt(&["shell","am","start","-W","-n",&c]) {
+                return Ok(format!("{installed}\n{out}"));
+            }
+        }
+    }
+    // Intent start covers runtimes where `cmd package` is unavailable but
+    // PackageManager itself resolves fine; monkey is the last resort.
+    if let Some(out) = attempt(&["shell","am","start","-W","-a","android.intent.action.MAIN",
+            "-c","android.intent.category.LAUNCHER","-p",package]) {
+        return Ok(format!("{installed}\n{out}"));
+    }
+    if let Some(out) = attempt(&["shell","monkey","-p",package,
+            "-c","android.intent.category.LAUNCHER","1"]) {
+        if out.contains("Events injected") {
+            return Ok(format!("{installed}\n{out}"));
+        }
+        failures.push(out);
+    }
+    Err(format!(
+        "APK 已安装，但找不到可启动的入口（{package} 没有可解析的 MAIN/LAUNCHER activity）：\
+         可能该包没有桌面入口、launcher 是被禁用的 activity-alias，或 apksim 的 PackageManager 解析与真机不同。\
+         请确认这是可直接打开的完整 APK 后重试。原始输出：{}",
+        failures.join(" | ")))
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
     #[test] fn missing_apk_errors() {
-        assert!(super::install_and_launch(15555,"x","/nonexistent.apk","a.b").is_err());
+        assert!(install_and_launch(15555,"x","/nonexistent.apk","a.b").is_err());
+    }
+    #[test] fn parses_brief_resolve() {
+        let out = "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncn.jingzhuan.stock/.MainActivity";
+        assert_eq!(parse_resolve_component(out, "cn.jingzhuan.stock").as_deref(),
+                   Some("cn.jingzhuan.stock/.MainActivity"));
+    }
+    #[test] fn rejects_no_activity_and_other_package() {
+        assert_eq!(parse_resolve_component("No activity found", "a.b"), None);
+        assert_eq!(parse_resolve_component("com.other/.Main", "a.b"), None);
+        assert_eq!(parse_resolve_component("", "a.b"), None);
+    }
+    #[test] fn install_output_checked_by_text() {
+        assert!(check_install_output("Performing Streamed Install\nSuccess").is_ok());
+        let e = check_install_output("Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries]").unwrap_err();
+        assert!(e.contains("架构"), "{e}");
+        assert!(check_install_output("").is_err());
+    }
+    #[test] fn am_start_error_detected_despite_exit_zero() {
+        let out = "Error: Activity not started, unable to resolve Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] pkg=cn.jingzhuan.stock }";
+        assert!(launch_output_error(out).is_some());
+        assert!(launch_output_error("Status: ok\nComplete").is_none());
+        assert!(launch_output_error("** No activities found to run, monkey aborted.").is_some());
     }
 }
