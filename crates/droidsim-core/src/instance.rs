@@ -71,7 +71,14 @@ impl Instance {
 
 /// Port pool for multi-instance adb endpoints, starting at 15555.
 pub fn allocate_port(used: &[u16]) -> Option<u16> {
-    (15555u16..=15654).find(|p| !used.contains(p))
+    allocate_port_with(used, |_| true)
+}
+
+/// Like `allocate_port`, but also skips ports failing `is_free` — e.g. held
+/// by an orphaned apksim process from a previous app session, which the
+/// managed registry knows nothing about.
+pub fn allocate_port_with(used: &[u16], is_free: impl Fn(u16) -> bool) -> Option<u16> {
+    (15555u16..=15654).find(|p| !used.contains(p) && is_free(*p))
 }
 
 /// Derive a safe, unique instance ID from an APK package name, ensuring it
@@ -130,6 +137,15 @@ mod tests {
     fn port_pool_skips_used() {
         assert_eq!(allocate_port(&[]), Some(15555));
         assert_eq!(allocate_port(&[15555, 15556]), Some(15557));
+    }
+
+    #[test]
+    fn port_pool_skips_occupied() {
+        // 15555 held by an orphan process: allocation moves on instead of
+        // spawning into a port that exits with "Address already in use".
+        assert_eq!(allocate_port_with(&[], |p| p != 15555), Some(15556));
+        assert_eq!(allocate_port_with(&[15556], |p| p != 15555), Some(15557));
+        assert_eq!(allocate_port_with(&[], |_| false), None);
     }
 
     #[test]

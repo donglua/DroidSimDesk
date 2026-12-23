@@ -10,6 +10,13 @@ struct ManagedEntry {
     state: InstanceState,
     port: u16,
     package: Option<String>,
+    output: Option<droidsim_core::runtime::LogTail>,
+}
+
+impl ManagedEntry {
+    fn new(state: InstanceState, port: u16, package: Option<String>) -> Self {
+        Self { child: None, state, port, package, output: None }
+    }
 }
 
 #[derive(Default)]
@@ -244,7 +251,7 @@ async fn launch_apk(
         }
     }
 
-    let chosen_port = {
+    let mut chosen_port = {
         let managed = state.managed.lock().map_err(|_| "state poisoned")?;
         if let Some(p) = port.filter(|&p| p > 0) {
             p
@@ -268,18 +275,21 @@ async fn launch_apk(
         // and the same-package conflict check sees it, even when it was
         // started outside this process (no child handle to hold).
         if let Ok(mut m) = state.managed.lock() {
-            m.entry(target_instance.clone()).or_insert(ManagedEntry {
-                child: None,
-                state: InstanceState::AppRunning,
-                port: chosen_port,
-                package: Some(pkg.clone()),
-            });
+            m.entry(target_instance.clone()).or_insert(ManagedEntry::new(
+                InstanceState::AppRunning,
+                chosen_port,
+                Some(pkg.clone()),
+            ));
         }
     }
     if !alive {
         // Reap a child that already exited: holding a dead handle would skip
-        // the respawn and burn the full wait_adb timeout.
-        let has_child = state
+        // the respawn and burn the full wait_adb timeout. A child still
+        // alive while its socket is dead and it is past the startup window
+        // is broken (engine died under a live wrapper): terminate the whole
+        // process group and respawn clean instead of reusing it.
+        let mut broken_child: Option<std::process::Child> = None;
+        let mut has_child = state
             .managed
             .lock()
             .map(|mut m| match m.get_mut(&target_instance) {
@@ -287,64 +297,195 @@ async fn launch_apk(
                     Some(child) => match child.try_wait() {
                         Ok(Some(_)) => {
                             entry.child = None;
+                            entry.output = None;
                             entry.state = InstanceState::Crashed;
                             false
                         }
-                        _ => true,
+                        _ if matches!(
+                            entry.state,
+                            InstanceState::Booting | InstanceState::AdbdReady
+                        ) =>
+                        {
+                            true
+                        }
+                        _ => {
+                            broken_child = entry.child.take();
+                            entry.output = None;
+                            entry.state = InstanceState::Crashed;
+                            false
+                        }
                     },
                     None => false,
                 },
                 None => false,
             })
             .unwrap_or(false);
-        if !has_child {
-            // Mark Starting before spawning so list_instances does not flash
-            // "stopped (leftover dir)" or allow cleanup while booting.
-            state.managed.lock().map_err(|_| "state poisoned")?.insert(
-                target_instance.clone(),
-                ManagedEntry {
-                    child: None,
-                    state: InstanceState::Booting,
-                    port: chosen_port,
-                    package: Some(pkg.clone()),
-                },
-            );
-            let inst = target_instance.clone();
-            let launched = match blocking(move || droidsim_core::runtime::spawn_adbd(&inst, chosen_port)).await {
-                Ok(l) => l,
-                Err(e) => {
+        if let Some(mut child) = broken_child {
+            blocking(move || {
+                droidsim_core::runtime::terminate_child(&mut child);
+                Ok(())
+            })
+            .await?;
+            state.log(format!(
+                "实例 {target_instance} 进程异常（socket 已死），已终止并自动重启"
+            ));
+        }
+
+        // Spawn (or reuse a booting child) and wait for adbd, with one
+        // automatic retry: a dead-socket leftover is cleaned before spawn
+        // (no manual 「清理残留」 step), an occupied port (orphaned apksim
+        // from a previous session) is swapped for a free one, and a child
+        // that exits early is detected at once instead of after the full
+        // timeout, cleaned up, and respawned once.
+        let mut attempt = 0;
+        loop {
+            if !has_child {
+                let inst = target_instance.clone();
+                let cleaned = blocking(move || {
+                    droidsim_core::discovery::auto_clean_dead_instance(&inst)
+                })
+                .await?;
+                if cleaned {
+                    state.log(format!(
+                        "已自动清理实例 {target_instance} 的残留死 socket，重新启动"
+                    ));
+                }
+                if port.is_none() && !droidsim_core::runtime::port_is_free(chosen_port) {
+                    let used: Vec<u16> = state
+                        .managed
+                        .lock()
+                        .map(|m| m.values().map(|e| e.port).collect())
+                        .unwrap_or_default();
+                    if let Some(free) = droidsim_core::instance::allocate_port_with(
+                        &used,
+                        droidsim_core::runtime::port_is_free,
+                    ) {
+                        state.log(format!(
+                            "端口 {chosen_port} 被占用（可能是上次残留进程），改用 {free}"
+                        ));
+                        chosen_port = free;
+                    }
+                }
+                // Mark Starting before spawning so list_instances does not
+                // flash "stopped (leftover dir)" or allow cleanup while booting.
+                state.managed.lock().map_err(|_| "state poisoned")?.insert(
+                    target_instance.clone(),
+                    ManagedEntry::new(
+                        InstanceState::Booting,
+                        chosen_port,
+                        Some(pkg.clone()),
+                    ),
+                );
+                let inst = target_instance.clone();
+                let launched = match blocking(move || {
+                    droidsim_core::runtime::spawn_adbd(&inst, chosen_port)
+                })
+                .await
+                {
+                    Ok(l) => l,
+                    Err(e) => {
+                        if let Ok(mut m) = state.managed.lock() {
+                            if let Some(entry) = m.get_mut(&target_instance) {
+                                entry.state = InstanceState::Crashed;
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                state.managed.lock().map_err(|_| "state poisoned")?.insert(
+                    target_instance.clone(),
+                    ManagedEntry {
+                        child: Some(launched.child),
+                        state: InstanceState::Booting,
+                        port: chosen_port,
+                        package: Some(pkg.clone()),
+                        output: Some(launched.output),
+                    },
+                );
+                state.log(format!(
+                    "已启动 apksim adbd 实例 {target_instance}（端口 {chosen_port}）"
+                ));
+            }
+
+            // Wait for adbd in chunks so an early child exit (port conflict,
+            // dead leftover) surfaces immediately with its log tail. A ready
+            // adb answer from an orphan on the same port does not count when
+            // our own child already exited.
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(180);
+            let mut exited: Option<String> = None;
+            loop {
+                let ready =
+                    blocking(move || droidsim_core::runtime::wait_adb(chosen_port, 2))
+                        .await
+                        .is_ok();
+                let child_exited = state
+                    .managed
+                    .lock()
+                    .map(|mut m| match m.get_mut(&target_instance) {
+                        Some(entry) => match entry.child.as_mut() {
+                            Some(child) => match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    entry.child = None;
+                                    entry.state = InstanceState::Crashed;
+                                    Some(format!(
+                                        "apksim 进程已退出（{status}）{}",
+                                        entry
+                                            .output
+                                            .as_ref()
+                                            .map(|t| {
+                                                let text =
+                                                    droidsim_core::runtime::log_tail_text(t);
+                                                if text.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!("。原始输出：{text}")
+                                                }
+                                            })
+                                            .unwrap_or_default()
+                                    ))
+                                }
+                                _ => None,
+                            },
+                            None => None,
+                        },
+                        None => None,
+                    })
+                    .unwrap_or(None);
+                if let Some(msg) = child_exited {
+                    exited = Some(msg);
+                    break;
+                }
+                if ready {
+                    break;
+                }
+                if std::time::Instant::now() > deadline {
                     if let Ok(mut m) = state.managed.lock() {
                         if let Some(entry) = m.get_mut(&target_instance) {
                             entry.state = InstanceState::Crashed;
                         }
                     }
-                    return Err(e);
-                }
-            };
-            state.managed.lock().map_err(|_| "state poisoned")?.insert(
-                target_instance.clone(),
-                ManagedEntry {
-                    child: Some(launched.child),
-                    state: InstanceState::Booting,
-                    port: chosen_port,
-                    package: Some(pkg.clone()),
-                },
-            );
-            state.log(format!(
-                "已启动 apksim adbd 实例 {target_instance}（端口 {chosen_port}）"
-            ));
-        }
-        if let Err(e) = blocking(move || droidsim_core::runtime::wait_adb(chosen_port, 180)).await {
-            if let Ok(mut m) = state.managed.lock() {
-                if let Some(entry) = m.get_mut(&target_instance) {
-                    entry.state = InstanceState::Crashed;
+                    return Err(
+                        "等待 droidsim adbd 超时（首次运行要下载约 600MB 运行时包）".into(),
+                    );
                 }
             }
-            return Err(e);
+            match exited {
+                None => break,
+                Some(msg) if attempt == 0 => {
+                    attempt += 1;
+                    has_child = false;
+                    state.log(format!(
+                        "实例 {target_instance} 启动失败，自动清理后重试：{msg}"
+                    ));
+                }
+                Some(msg) => return Err(msg),
+            }
         }
         if let Ok(mut m) = state.managed.lock() {
             if let Some(entry) = m.get_mut(&target_instance) {
                 entry.state = InstanceState::AdbdReady;
+                entry.port = chosen_port;
             }
         }
     }
@@ -391,8 +532,9 @@ async fn stop_instance(
     blocking(move || {
         let _ = droidsim_core::control::control_text(&inst, "quit");
         if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Whole process group: killing only the android CLI wrapper
+            // orphans apksim/engine holding the port and run-dir lock.
+            droidsim_core::runtime::terminate_child(&mut child);
         }
         Ok("stopped".to_string())
     })

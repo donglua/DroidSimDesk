@@ -1,8 +1,11 @@
 
 //! Launch orchestration: `android apksim -- adbd` + Safe-ADB install/start.
 //! droidsim is hidden behind ANDROID_CLI_APKSIM=1 in Google's Android CLI.
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Shared lookup: PATH plus well-known install locations, so a GUI launch
@@ -23,18 +26,96 @@ pub fn apk_package(apk: &str) -> Option<String> {
     }
     None
 }
-pub struct Launched { pub child: Child, pub instance: String, pub port: u16 }
+/// Bounded tail of a spawned adbd's stdout/stderr, drained on background
+/// threads. The pipes must be drained: apksim logs verbosely and an unread
+/// pipe fills (~64K) and blocks the child. The tail also makes an early
+/// exit diagnosable (e.g. "can't listen ... Address already in use" when an
+/// orphaned apksim from a previous session still holds the port).
+pub type LogTail = Arc<Mutex<VecDeque<String>>>;
+
+fn drain_pipe<R: std::io::Read + Send + 'static>(reader: R, tail: LogTail) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(mut t) = tail.lock() {
+                if t.len() >= 50 { t.pop_front(); }
+                t.push_back(line);
+            }
+        }
+    });
+}
+
+pub fn log_tail_text(tail: &LogTail) -> String {
+    tail.lock()
+        .map(|t| t.iter().cloned().collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
+}
+
+pub struct Launched {
+    pub child: Child,
+    pub instance: String,
+    pub port: u16,
+    pub output: LogTail,
+}
 pub fn spawn_adbd(instance: &str, port: u16) -> Result<Launched, String> {
     crate::control::validate_instance(instance)?;
     let android = find_tool("android").ok_or(
         "未找到 Android CLI（android）。安装：brew install --cask android-cli（macOS）")?;
-    let child = Command::new(android)
-        .args(["--no-metrics","apksim","--","adbd","--headless","--port",&port.to_string(),
+    let mut cmd = Command::new(android);
+    cmd.args(["--no-metrics","apksim","--","adbd","--headless","--port",&port.to_string(),
                "--instance",instance])
         .env("ANDROID_CLI_APKSIM","1").env("ADB_MDNS","0").env("ADB_MDNS_OPENSCREEN","0")
-        .stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|e| format!("spawn apksim: {e}"))?;
-    Ok(Launched { child, instance: instance.to_string(), port })
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Own process group: the android CLI wrapper forks apksim + engine
+    // children; killing only the wrapper orphans them (holding the adb port
+    // and run-dir lock), which then breaks the next launch.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("spawn apksim: {e}"))?;
+    let output: LogTail = Arc::new(Mutex::new(VecDeque::new()));
+    if let Some(out) = child.stdout.take() { drain_pipe(out, output.clone()); }
+    if let Some(err) = child.stderr.take() { drain_pipe(err, output.clone()); }
+    Ok(Launched { child, instance: instance.to_string(), port, output })
+}
+
+/// Terminate a spawned adbd and its whole process group (wrapper + apksim +
+/// engine), escalating to SIGKILL after a grace period. Killing only the
+/// wrapper leaves orphans holding the port for the next launch.
+pub fn terminate_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        let _ = Command::new("kill")
+            .args(["-TERM", &format!("-{pgid}")])
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => break,
+            }
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pgid}")])
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// True when nothing is listening on the adb port. An orphaned apksim from
+/// a previous app session can hold 15555 while its control socket is dead;
+/// spawning into that port exits immediately, so pick a free one instead.
+pub fn port_is_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 fn adb(port: u16, args: &[&str]) -> Result<String, String> {
     let bin = find_tool("adb").ok_or("未找到 adb")?;
@@ -358,6 +439,45 @@ mod tests {
     use super::*;
     #[test] fn missing_apk_errors() {
         assert!(install_and_launch(15555,"x","/nonexistent.apk","a.b").is_err());
+    }
+    #[test] fn port_is_free_detects_listener() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(!port_is_free(port));
+        drop(listener);
+        assert!(port_is_free(port));
+    }
+    #[cfg(unix)]
+    #[test] fn terminate_child_kills_process_group() {
+        use std::os::unix::process::CommandExt;
+        // Wrapper forks a grandchild (like android CLI -> apksim); killing
+        // only the wrapper would orphan it holding the port.
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 60 & wait"])
+            .process_group(0)
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let started = Instant::now();
+        terminate_child(&mut child);
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+    #[test] fn drain_pipe_keeps_bounded_tail() {
+        let tail: LogTail = Arc::new(Mutex::new(VecDeque::new()));
+        let data: Vec<u8> = (0..80).flat_map(|i| format!("line-{i}\n").into_bytes()).collect();
+        drain_pipe(std::io::Cursor::new(data), tail.clone());
+        // Drain runs on a thread; poll briefly for it to finish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = log_tail_text(&tail);
+            if text.contains("line-79") {
+                assert!(!text.contains("line-0\n"), "tail must be bounded: {text}");
+                assert!(text.lines().count() <= 50);
+                break;
+            }
+            assert!(Instant::now() < deadline, "drain thread stalled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test] fn parses_brief_resolve() {
         let out = "priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=true\ncn.jingzhuan.stock/.MainActivity";

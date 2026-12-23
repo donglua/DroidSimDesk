@@ -143,6 +143,36 @@ pub fn remove_stale_in(dir: &Path, instance: &str) -> Result<(), String> {
     }
 }
 
+/// Auto-clean a dead leftover instance before (re)launch, so the user never
+/// has to click 「清理残留」 first. Only a definitively dead socket
+/// (`ECONNREFUSED`: engine exited, socket file left behind) is removed —
+/// spawning adbd into that dir otherwise fails or resurrects a broken
+/// instance. A missing socket is a cleanly stopped instance whose data dir
+/// is reused as-is; a live socket is left alone. Returns true when a dead
+/// leftover was removed.
+pub fn auto_clean_dead_instance(instance: &str) -> Result<bool, String> {
+    let dir = apksim_run_dir().ok_or("HOME not set")?;
+    auto_clean_dead_in(&dir, instance)
+}
+
+pub fn auto_clean_dead_in(dir: &Path, instance: &str) -> Result<bool, String> {
+    crate::control::validate_instance(instance)?;
+    let path = dir.join(instance);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("检查实例 {instance} 目录失败：{e}")),
+    }
+    match probe_socket(&path.join("control.sock")) {
+        SocketStatus::DeadRefused => {
+            remove_stale_in(dir, instance)?;
+            Ok(true)
+        }
+        SocketStatus::Alive | SocketStatus::Missing => Ok(false),
+        other => Err(socket_error_message(instance, other, None)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +260,41 @@ mod tests {
         assert!(remove_stale_in(&base, "../evil").is_err());
         std::fs::remove_dir_all(&base).ok();
         std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_clean_removes_only_dead_socket_leftovers() {
+        use std::os::unix::net::UnixListener;
+        let base = std::env::temp_dir().join(format!("dsd-autoclean-{}", std::process::id()));
+        let dead = base.join("inst-dead");
+        let live = base.join("inst-live");
+        let empty = base.join("inst-empty");
+        let fake = base.join("inst-fake");
+        for d in [&dead, &live, &empty, &fake] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        {
+            let _gone = UnixListener::bind(dead.join("control.sock")).unwrap();
+        }
+        let _live = UnixListener::bind(live.join("control.sock")).unwrap();
+        std::fs::write(fake.join("control.sock"), b"not-a-sock").unwrap();
+
+        // Dead socket: removed so a relaunch starts clean, no manual step.
+        assert_eq!(auto_clean_dead_in(&base, "inst-dead"), Ok(true));
+        assert!(!dead.exists());
+        // Live and cleanly-stopped (missing socket) dirs are preserved.
+        assert_eq!(auto_clean_dead_in(&base, "inst-live"), Ok(false));
+        assert!(live.is_dir());
+        assert_eq!(auto_clean_dead_in(&base, "inst-empty"), Ok(false));
+        assert!(empty.is_dir());
+        // No leftover at all: nothing to do, not an error.
+        assert_eq!(auto_clean_dead_in(&base, "inst-absent"), Ok(false));
+        // Invalid socket file is surfaced, never silently deleted.
+        assert!(auto_clean_dead_in(&base, "inst-fake").is_err());
+        assert!(fake.is_dir());
+        assert!(auto_clean_dead_in(&base, "../evil").is_err());
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
