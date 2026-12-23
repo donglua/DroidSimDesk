@@ -74,6 +74,38 @@ pub fn allocate_port(used: &[u16]) -> Option<u16> {
     (15555u16..=15654).find(|p| !used.contains(p))
 }
 
+/// Derive a safe, unique instance ID from an APK package name, ensuring it
+/// passes `control::validate_instance` and does not collide with `existing`.
+pub fn unique_instance_id(package: &str, existing: &[String]) -> String {
+    let mut base = String::with_capacity(package.len().min(56));
+    for c in package.chars() {
+        let mapped = if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            c
+        } else {
+            '-'
+        };
+        if mapped == '.' && base.ends_with('.') {
+            continue;
+        }
+        base.push(mapped);
+        if base.len() >= 56 {
+            break;
+        }
+    }
+    let trimmed = base.trim_matches(|c| c == '.' || c == '-');
+    let stem = if trimmed.is_empty() { "desk" } else { trimmed };
+    if !existing.iter().any(|e| e == stem) {
+        return stem.to_string();
+    }
+    for n in 2..=9999 {
+        let candidate = format!("{stem}-{n}");
+        if !existing.iter().any(|e| e == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{stem}-{}", std::process::id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +130,20 @@ mod tests {
     fn port_pool_skips_used() {
         assert_eq!(allocate_port(&[]), Some(15555));
         assert_eq!(allocate_port(&[15555, 15556]), Some(15557));
+    }
+
+    #[test]
+    fn unique_instance_id_sanitizes_and_dedupes() {
+        assert_eq!(unique_instance_id("cn.example.app", &[]), "cn.example.app");
+        assert_eq!(
+            unique_instance_id("cn.example.app", &["cn.example.app".into()]),
+            "cn.example.app-2"
+        );
+        assert_eq!(unique_instance_id("..bad/name..", &[]), "bad-name");
+        assert_eq!(unique_instance_id("...", &[]), "desk");
+        let long = format!("com.{}", "a".repeat(80));
+        let id = unique_instance_id(&long, &[]);
+        assert!(id.len() <= 64);
+        assert!(crate::control::validate_instance(&id).is_ok());
     }
 }

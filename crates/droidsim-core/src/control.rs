@@ -4,11 +4,12 @@
 //! Unix-socket connection, `COMMAND ARGS\n`, half-close write, reply is
 //! `OK <len>\n<payload>` or `ERR <message>\n`. Reference:
 //! https://gist.github.com/tajchert/c7e45d3c9037e4a82995e634a4856766
-use std::io::{Read, Write};
-use std::path::PathBuf;
+use serde::Serialize;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
+use std::os::unix::{fs::FileTypeExt, net::UnixStream};
 
 pub fn socket_path(instance: &str) -> Result<PathBuf, String> {
     validate_instance(instance)?;
@@ -18,7 +19,8 @@ pub fn socket_path(instance: &str) -> Result<PathBuf, String> {
 pub fn validate_instance(instance: &str) -> Result<(), String> {
     if instance.is_empty() || instance.len() > 64
         || !instance.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-'|'_'|'.'))
-        || instance.starts_with('.') {
+        || instance.starts_with('.')
+        || instance.contains("..") {
         return Err(format!("invalid instance name: {instance}"));
     }
     Ok(())
@@ -69,25 +71,105 @@ pub fn parse_reply_in_place(mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
 /// ("connect .../control.sock: No such file or directory (os error 2)") tells
 /// the user nothing actionable; a leftover run dir with no socket simply
 /// means the instance is not running.
+/// Result of inspecting and probing an instance's `control.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SocketStatus {
+    Alive,
+    Missing,
+    DeadRefused,
+    Timeout,
+    PermissionDenied,
+    InvalidFileType,
+    OtherError,
+}
+
+fn classify_io_error(e: &std::io::Error) -> SocketStatus {
+    match e.kind() {
+        ErrorKind::NotFound => SocketStatus::Missing,
+        ErrorKind::ConnectionRefused => SocketStatus::DeadRefused,
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => SocketStatus::Timeout,
+        ErrorKind::PermissionDenied => SocketStatus::PermissionDenied,
+        _ => SocketStatus::OtherError,
+    }
+}
+
+/// Inspect `path` without following symlinks and verify it is a Unix socket.
+fn check_socket_metadata(path: &Path) -> Result<(), SocketStatus> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| classify_io_error(&e))?;
+    #[cfg(unix)]
+    {
+        if !meta.file_type().is_socket() {
+            return Err(SocketStatus::InvalidFileType);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Err(SocketStatus::OtherError)
+    }
+}
+
+/// Short-lived connect probe that distinguishes alive sockets from missing,
+/// dead (`ECONNREFUSED`), timed-out, permission-denied (`EACCES`), or non-socket files.
+#[cfg(unix)]
+pub fn probe_socket(path: &Path) -> SocketStatus {
+    if let Err(status) = check_socket_metadata(path) {
+        return status;
+    }
+    match UnixStream::connect(path) {
+        Ok(stream) => {
+            drop(stream);
+            SocketStatus::Alive
+        }
+        Err(e) => classify_io_error(&e),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn probe_socket(_path: &Path) -> SocketStatus {
+    SocketStatus::OtherError
+}
+
 pub fn not_running_error(instance: &str) -> String {
     format!("实例 {instance} 未运行：先在左侧填 APK 路径点「安装并运行」，或清理残留实例目录")
+}
+
+pub fn socket_error_message(instance: &str, status: SocketStatus, detail: Option<&str>) -> String {
+    match status {
+        SocketStatus::Missing => not_running_error(instance),
+        SocketStatus::DeadRefused => {
+            format!("实例 {instance} 已退出（残留死 socket，连接被拒绝）：可点击「清理残留」或重新「安装并运行」")
+        }
+        SocketStatus::Timeout => {
+            format!("实例 {instance} 连接超时：可能仍在启动或卡顿，请稍候重试")
+        }
+        SocketStatus::PermissionDenied => {
+            let suffix = detail.map(|d| format!("（{d}）")).unwrap_or_default();
+            format!("无法访问实例 {instance}：权限不足{suffix}")
+        }
+        SocketStatus::InvalidFileType => {
+            format!("实例 {instance} 的 control.sock 不是有效的 Unix Socket（可能是普通文件、目录或符号链接），请手动检查")
+        }
+        SocketStatus::OtherError => {
+            let suffix = detail.map(|d| format!("：{d}")).unwrap_or_default();
+            format!("连接实例 {instance} 失败{suffix}")
+        }
+        SocketStatus::Alive => format!("实例 {instance} 正在运行"),
+    }
 }
 
 #[cfg(unix)]
 pub fn control(instance: &str, cmd: &str) -> Result<Vec<u8>, String> {
     validate_command(cmd)?;
     let path = socket_path(instance)?;
-    if !path.exists() {
-        return Err(not_running_error(instance));
+    if let Err(status) = check_socket_metadata(&path) {
+        return Err(socket_error_message(instance, status, None));
     }
     let mut s = UnixStream::connect(&path).map_err(|e| {
-        // Socket file present but nobody listening (stale file after a crash)
-        // is the same user-visible state: instance not running.
-        if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) {
-            not_running_error(instance)
-        } else {
-            format!("连接实例 {instance} 失败：{e}")
-        }
+        let status = classify_io_error(&e);
+        socket_error_message(instance, status, Some(&e.to_string()))
     })?;
     let timeout = if cmd.starts_with("screenshot") || cmd.starts_with("dump-views") { 5 } else { 2 };
     s.set_read_timeout(Some(Duration::from_secs(timeout))).ok();
@@ -146,6 +228,36 @@ mod tests {
         assert!(validate_command("ping\nquit").is_err());
         assert!(validate_instance("../evil").is_err());
         assert!(validate_instance("dev-1").is_ok());
+    }
+    #[cfg(unix)]
+    #[test] fn probe_socket_distinguishes_missing_invalid_dead_and_alive() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("dsd-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(probe_socket(&dir.join("missing.sock")), SocketStatus::Missing);
+
+        let regular = dir.join("regular.sock");
+        std::fs::write(&regular, b"not a socket").unwrap();
+        assert_eq!(probe_socket(&regular), SocketStatus::InvalidFileType);
+
+        let dead = dir.join("dead.sock");
+        {
+            let _l = UnixListener::bind(&dead).unwrap();
+        }
+        assert_eq!(probe_socket(&dead), SocketStatus::DeadRefused);
+
+        let live = dir.join("live.sock");
+        let _listener = UnixListener::bind(&live).unwrap();
+        assert_eq!(probe_socket(&live), SocketStatus::Alive);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test] fn socket_error_messages_keep_permission_and_type_distinct() {
+        assert!(socket_error_message("a", SocketStatus::PermissionDenied, None).contains("权限不足"));
+        assert!(socket_error_message("a", SocketStatus::InvalidFileType, None).contains("不是有效的 Unix Socket"));
+        assert!(socket_error_message("a", SocketStatus::DeadRefused, None).contains("死 socket"));
+        assert!(socket_error_message("a", SocketStatus::Timeout, None).contains("超时"));
+        assert!(validate_instance("a..b").is_err());
     }
     #[test] fn not_running_message_is_actionable_not_raw_os_error() {
         let msg = not_running_error("cn.example.app");

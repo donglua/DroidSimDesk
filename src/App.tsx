@@ -8,14 +8,47 @@ import {
 
 type ToolStatus = { name: string; found: boolean; path: string | null };
 type EnvReport = { os: string; arch: string; tools: ToolStatus[]; discovered_instances: number };
-type Instance = { id: string; run_dir: string; has_control_socket: boolean };
+type InstanceStatus =
+  | "running"
+  | "starting"
+  | "stopped-missing-socket"
+  | "stopped-dead-socket"
+  | "permission-denied"
+  | "timeout"
+  | "invalid-socket-file"
+  | "unknown-error";
+type Instance = {
+  id: string;
+  run_dir: string;
+  has_control_socket: boolean;
+  status: InstanceStatus;
+  managed: boolean;
+};
+
+const statusLabel = (s: InstanceStatus) => {
+  switch (s) {
+    case "running": return "运行中";
+    case "starting": return "启动中";
+    case "stopped-dead-socket": return "已退出（残留死 socket）";
+    case "stopped-missing-socket": return "已停止（残留目录）";
+    case "permission-denied": return "权限不足";
+    case "timeout": return "连接超时";
+    case "invalid-socket-file": return "Socket 文件异常";
+    default: return "状态异常";
+  }
+};
+const isCleanable = (s: InstanceStatus) =>
+  s === "stopped-missing-socket" || s === "stopped-dead-socket";
 type Frame = { w: number; h: number; at: string; black: boolean };
 
 // Never surface raw socket/OS errors: a missing control.sock is simply
 // "instance not running" (leftover run dir), whatever the backend phrasing.
 const friendlyError = (e: unknown) => {
   const m = String(e);
-  return /control\.sock|os error 2|No such file|instance not running/i.test(m)
+  if (/权限不足|Permission denied|EACCES/i.test(m)) return m;
+  if (/不是有效的 Unix Socket|符号链接/i.test(m)) return m;
+  if (/超时|Timed out/i.test(m)) return m;
+  return /os error 2|No such file|instance not running/i.test(m)
     ? "实例未运行：先在左侧填 APK 路径点「安装并运行」，或清理残留实例目录"
     : m;
 };
@@ -46,7 +79,13 @@ export default function App() {
   const envInFlight = useRef(false);
   const refreshInFlight = useRef(false);
   const grabInFlight = useRef(false);
+  const refreshSeq = useRef(0);
+  const grabSeq = useRef(0);
+  const ctlSeq = useRef(0);
+  const grabTimer = useRef<number | null>(null);
+  const selectedRef = useRef<string>("");
   const instancesRef = useRef<Instance[]>([]);
+  selectedRef.current = selected;
 
   // Environment probe is comparatively expensive and rarely changes: run it
   // once at startup (and on demand via 重新检测), not on every poll tick.
@@ -59,18 +98,21 @@ export default function App() {
   }, []);
 
   const refresh = useCallback(async () => {
+    // Seq tokens drop stale responses; the in-flight guard additionally
+    // stops the 3s poll piling up probe connections on a slow backend.
     if (refreshInFlight.current) return;
     refreshInFlight.current = true;
+    const seq = ++refreshSeq.current;
     try {
       const [i, l] = await Promise.all([
         invoke<Instance[]>("list_instances"), invoke<string[]>("app_log")]);
+      if (seq !== refreshSeq.current) return;
       setInstances(i); instancesRef.current = i; setLog(l);
-      // Auto-select only a running instance. A leftover dir without
-      // control.sock is stopped: selecting it would poll a dead socket
-      // every 2s and spam raw connect errors.
+      // Auto-select only a running (or currently starting) instance.
       setSelected((s) =>
         (s && i.some((x) => x.id === s) ? s : "")
-        || i.find((x) => x.has_control_socket)?.id || "");
+        || i.find((x) => x.status === "running")?.id
+        || i.find((x) => x.status === "starting")?.id || "");
     } catch { /* preview mode */ }
     finally { refreshInFlight.current = false; }
   }, []);
@@ -94,30 +136,47 @@ export default function App() {
     return () => un?.();
   }, []);
 
-  const grab = useCallback(async () => {
-    if (!selected || grabInFlight.current) return;
-    // Known-stopped instance (no control.sock): do not poll a dead socket.
-    const known = instancesRef.current.find((x) => x.id === selected);
-    if (known && !known.has_control_socket) return;
+  const grab = useCallback(async (explicitTarget?: string) => {
+    const target = explicitTarget || selected;
+    if (!target || grabInFlight.current) return;
+    // Only poll instances whose control socket is actually alive.
+    const known = instancesRef.current.find((x) => x.id === target);
+    if (known && known.status !== "running") return;
     grabInFlight.current = true;
+    const seq = ++grabSeq.current;
     try {
-      const url = await invoke<string>("screenshot", { instance: selected });
+      const url = await invoke<string>("screenshot", { instance: target });
+      if (seq !== grabSeq.current || selectedRef.current !== target) return;
       if (!url.startsWith("data:image/png;base64,") || url.length < 100) {
         throw new Error("截图返回为空或不是 PNG");
       }
       setShot(url);
       setShotError("");
     } catch (e) {
+      if (seq !== grabSeq.current || selectedRef.current !== target) return;
       // Never fail silently: a black/stale preview with no reason is the
       // exact confusion this state exists to prevent.
       setShotError(friendlyError(e));
     } finally { grabInFlight.current = false; }
   }, [selected]);
   useEffect(() => {
+    grabSeq.current++;
+    if (grabTimer.current !== null) {
+      clearTimeout(grabTimer.current);
+      grabTimer.current = null;
+    }
     setShot(""); setFrame(null); setShotError("");
     grab();
     if (!autoShot) return;
-    const t = setInterval(grab, 2000); return () => clearInterval(t);
+    const t = setInterval(grab, 2000);
+    return () => {
+      clearInterval(t);
+      grabSeq.current++;
+      if (grabTimer.current !== null) {
+        clearTimeout(grabTimer.current);
+        grabTimer.current = null;
+      }
+    };
   }, [grab, autoShot]);
 
   // Inspect each decoded frame: dimensions, arrival time, all-black check.
@@ -141,12 +200,21 @@ export default function App() {
   };
 
   const ctl = useCallback(async (command: string, show = false, title = "") => {
-    if (!selected) return;
+    const target = selected;
+    if (!target) return;
+    const seq = ++ctlSeq.current;
     try {
-      const out = await invoke<string>("control", { instance: selected, command });
+      const out = await invoke<string>("control", { instance: target, command });
+      if (seq !== ctlSeq.current || selectedRef.current !== target) return;
       if (show) { setPanel(out.slice(0, 20000)); setPanelTitle(title || command); }
-      setTimeout(grab, 350);
-    } catch (e) { setPanel(friendlyError(e)); setPanelTitle("命令失败"); }
+      if (grabTimer.current !== null) clearTimeout(grabTimer.current);
+      grabTimer.current = window.setTimeout(() => {
+        if (selectedRef.current === target) grab();
+      }, 350);
+    } catch (e) {
+      if (seq !== ctlSeq.current || selectedRef.current !== target) return;
+      setPanel(friendlyError(e)); setPanelTitle("命令失败");
+    }
   }, [selected, grab]);
 
   const launch = async () => {
@@ -155,14 +223,19 @@ export default function App() {
     setPanel("启动中…首次运行 Android CLI 会下载约 600MB 运行时包，请稍候。");
     try {
       const out = await invoke<string>("launch_apk", {
-        apk, instance: selected || "desk1", port: 15555, package: pkg || null });
-      setPanel(out); setPanelTitle("启动结果");
-      if (!selected) setSelected("desk1");
+        apk, instance: selected || null, port: null, package: pkg || null });
+      const m = out.match(/^INSTANCE=([^\n]+)\n?/);
+      const launchedId = m ? m[1] : selected;
+      setPanel(m ? out.slice(m[0].length) : out);
+      setPanelTitle("启动结果");
+      if (launchedId) { selectedRef.current = launchedId; setSelected(launchedId); }
       await refresh();
       // The first frames after am start are often black while the app draws
       // its first window; retry a few times instead of sitting on black.
-      for (const wait of [600, 1500, 3000]) { await sleep(wait); await grab(); }
-    } catch (e) { setPanel(String(e)); setPanelTitle("启动失败"); }
+      // Pass the id explicitly: this closure's `selected` is still the
+      // pre-launch value when no instance was selected before.
+      for (const wait of [600, 1500, 3000]) { await sleep(wait); await grab(launchedId); }
+    } catch (e) { setPanel(friendlyError(e)); setPanelTitle("启动失败"); }
     finally { setBusy(false); }
   };
 
@@ -302,8 +375,10 @@ export default function App() {
 
   const runtimeReady = !!env?.tools.find((t) => t.name === "android")?.found;
   const selectedInstance = instances.find((i) => i.id === selected);
-  const selectedRunning = !!selectedInstance?.has_control_socket;
-  const frameState = selected && !selectedRunning ? "实例未运行"
+  const selectedRunning = selectedInstance?.status === "running";
+  const selectedStarting = selectedInstance?.status === "starting";
+  const frameState = selected && selectedStarting ? "实例启动中"
+    : selected && !selectedRunning ? (selectedInstance ? statusLabel(selectedInstance.status) : "实例未运行")
     : shotError ? "截图失败"
     : !selected ? "未选实例"
     : !shot ? "等待首帧"
@@ -344,14 +419,14 @@ export default function App() {
               : instances.map((i) => (
                 <div key={i.id} className={i.id === selected ? "instance sel" : "instance"}
                   onClick={() => setSelected(i.id)} title={i.run_dir}>
-                  <span className={i.has_control_socket ? "dot on" : "dot"} />
+                  <span className={i.status === "running" ? "dot on" : i.status === "starting" ? "dot" : "dot off"} />
                   <div className="instance-text">
-                    <div className="ellipsis">{i.id}</div>
+                    <div className="ellipsis">{i.id}{i.managed ? " · 托管" : ""}</div>
                     <div className="hint ellipsis">
-                      {i.has_control_socket ? "运行中" : "已停止（残留目录）"} · {i.run_dir}
+                      {statusLabel(i.status)} · {i.run_dir}
                     </div>
                   </div>
-                  {!i.has_control_socket && (
+                  {isCleanable(i.status) && (
                     <button title="删除残留实例目录"
                       onClick={(e) => { e.stopPropagation(); cleanupStale(i.id); }}>
                       清理残留
@@ -383,7 +458,7 @@ export default function App() {
             <span className="spacer" />
             <label className="check"><input type="checkbox" checked={autoShot}
               onChange={(e) => setAutoShot(e.target.checked)} /> 自动刷新</label>
-            <button disabled={!selectedRunning} onClick={grab}>📷 截图</button>
+            <button disabled={!selectedRunning} onClick={() => grab()}>📷 截图</button>
             <button disabled={!shot} onClick={() => { const a = document.createElement("a");
               a.href = shot; a.download = `droidsimdesk-${selected}.png`; a.click(); }}>保存截图</button>
           </div>
@@ -402,7 +477,7 @@ export default function App() {
                         <p className="hint">{shotError
                           || "实例在跑但应用还没画出首帧，或应用已退出。可以等几秒、点重新截图，或看 logcat。"}</p>
                         <div className="controls">
-                          <button onClick={grab}>重新截图</button>
+                          <button onClick={() => grab()}>重新截图</button>
                           <button disabled={!selected}
                             onClick={() => ctl("logcat -t 200", true, "logcat")}>看 logcat</button>
                         </div>
@@ -410,18 +485,21 @@ export default function App() {
                   </>
                 : <div className="phone-screen"><div className="phone-title">画面预览</div>
                     {selected && !selectedRunning ? <>
-                      <p>实例 {selected} 未运行</p>
-                      <p className="hint">这是停止后残留的实例目录，没有 control.sock。
+                      <p>实例 {selected}：{selectedInstance ? statusLabel(selectedInstance.status) : "未运行"}</p>
+                      <p className="hint">{selectedStarting
+                        ? "实例正在启动中，等待 control.sock 就绪…"
+                        : "当前无法连接到有效的 control.sock。"}
                         {apk ? "点下面按钮即可重新安装并运行。" : "先在左侧填 APK 路径，再点「安装并运行」。"}</p>
                       <div className="controls">
                         <button className="primary" disabled={busy || !apk} onClick={launch}>
                           {busy ? "启动中…" : "▶ 安装并运行"}</button>
-                        <button onClick={() => cleanupStale(selected)}>清理残留目录</button>
+                        {selectedInstance && isCleanable(selectedInstance.status) && (
+                          <button onClick={() => cleanupStale(selected)}>清理残留目录</button>)}
                       </div>
                     </> : <>
                       <p>{shotError || "实例运行后这里显示实时截图。"}</p>
                       <p className="hint">点按 / 滑动 / 长按 / 滚轮 / 双指捏合 / 方向键都可操作</p>
-                      {selected && <button onClick={grab}>重新截图</button>}
+                      {selected && <button onClick={() => grab()}>重新截图</button>}
                     </>}
                   </div>}
             </div>
