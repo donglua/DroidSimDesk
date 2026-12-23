@@ -40,8 +40,34 @@ pub fn discover_in(dir: &std::path::Path) -> Vec<DiscoveredInstance> {
             }
         })
         .collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
+    // Running instances first; leftover dirs without a socket (instance
+    // stopped/crashed, run dir not cleaned up) sort last and are shown as
+    // stopped, never auto-selected for screenshot polling.
+    out.sort_by(|a, b| {
+        b.has_control_socket
+            .cmp(&a.has_control_socket)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     out
+}
+
+/// Remove a leftover instance run dir. Refuses while control.sock exists so
+/// a running instance can never be deleted out from under the runtime.
+pub fn remove_stale_instance(instance: &str) -> Result<(), String> {
+    let dir = apksim_run_dir().ok_or("HOME not set")?;
+    remove_stale_in(&dir, instance)
+}
+
+pub fn remove_stale_in(dir: &std::path::Path, instance: &str) -> Result<(), String> {
+    crate::control::validate_instance(instance)?;
+    let path = dir.join(instance);
+    if path.join("control.sock").exists() {
+        return Err(format!("实例 {instance} 正在运行，不能清理；先停止实例"));
+    }
+    if !path.is_dir() {
+        return Err(format!("实例 {instance} 的残留目录不存在"));
+    }
+    std::fs::remove_dir_all(&path).map_err(|e| format!("清理残留目录失败：{e}"))
 }
 
 #[cfg(test)]
@@ -64,6 +90,21 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert!(found[0].has_control_socket);
         assert!(!found[1].has_control_socket);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn stale_cleanup_refuses_running_and_removes_leftover() {
+        let base = std::env::temp_dir().join(format!("dsd-stale-{}", std::process::id()));
+        let running = base.join("inst-run");
+        std::fs::create_dir_all(&running).unwrap();
+        std::fs::write(running.join("control.sock"), b"").unwrap();
+        std::fs::create_dir_all(base.join("inst-dead")).unwrap();
+        assert!(remove_stale_in(&base, "inst-run").is_err());
+        assert!(running.is_dir());
+        assert!(remove_stale_in(&base, "inst-dead").is_ok());
+        assert!(!base.join("inst-dead").exists());
+        assert!(remove_stale_in(&base, "../evil").is_err());
         std::fs::remove_dir_all(&base).ok();
     }
 }

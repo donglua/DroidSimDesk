@@ -65,12 +65,30 @@ pub fn parse_reply_in_place(mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
     buf.truncate(len);
     Ok(buf)
 }
+/// User-facing message for a missing/dead control socket. The raw OS error
+/// ("connect .../control.sock: No such file or directory (os error 2)") tells
+/// the user nothing actionable; a leftover run dir with no socket simply
+/// means the instance is not running.
+pub fn not_running_error(instance: &str) -> String {
+    format!("实例 {instance} 未运行：先在左侧填 APK 路径点「安装并运行」，或清理残留实例目录")
+}
+
 #[cfg(unix)]
 pub fn control(instance: &str, cmd: &str) -> Result<Vec<u8>, String> {
     validate_command(cmd)?;
     let path = socket_path(instance)?;
-    let mut s = UnixStream::connect(&path)
-        .map_err(|e| format!("connect {}: {e} (instance not running?)", path.display()))?;
+    if !path.exists() {
+        return Err(not_running_error(instance));
+    }
+    let mut s = UnixStream::connect(&path).map_err(|e| {
+        // Socket file present but nobody listening (stale file after a crash)
+        // is the same user-visible state: instance not running.
+        if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) {
+            not_running_error(instance)
+        } else {
+            format!("连接实例 {instance} 失败：{e}")
+        }
+    })?;
     let timeout = if cmd.starts_with("screenshot") || cmd.starts_with("dump-views") { 5 } else { 2 };
     s.set_read_timeout(Some(Duration::from_secs(timeout))).ok();
     s.set_write_timeout(Some(Duration::from_secs(2))).ok();
@@ -128,6 +146,12 @@ mod tests {
         assert!(validate_command("ping\nquit").is_err());
         assert!(validate_instance("../evil").is_err());
         assert!(validate_instance("dev-1").is_ok());
+    }
+    #[test] fn not_running_message_is_actionable_not_raw_os_error() {
+        let msg = not_running_error("cn.example.app");
+        assert!(msg.contains("未运行"));
+        assert!(!msg.contains("os error"));
+        assert!(!msg.contains("control.sock"));
     }
     #[test] fn b64() { assert_eq!(base64(b"hello"), "aGVsbG8="); assert_eq!(base64(b""), ""); }
     #[test] fn b64_all_remainders() {

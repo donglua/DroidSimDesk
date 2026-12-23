@@ -41,6 +41,16 @@ async fn list_instances() -> Result<Vec<DiscoveredInstance>, String> {
     blocking(|| Ok(discover_instances())).await
 }
 #[tauri::command]
+async fn cleanup_stale_instance(
+    state: tauri::State<'_, AppState>,
+    instance: String,
+) -> Result<String, String> {
+    let inst = instance.clone();
+    blocking(move || droidsim_core::discovery::remove_stale_instance(&inst)).await?;
+    state.log(format!("已清理残留实例目录 {instance}"));
+    Ok("cleaned".into())
+}
+#[tauri::command]
 fn app_log(state: tauri::State<'_, AppState>) -> Vec<String> {
     state.log.lock().map(|l| l.clone()).unwrap_or_default()
 }
@@ -144,6 +154,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             env_report,
             list_instances,
+            cleanup_stale_instance,
             app_log,
             control,
             screenshot,

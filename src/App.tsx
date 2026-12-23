@@ -11,6 +11,15 @@ type EnvReport = { os: string; arch: string; tools: ToolStatus[]; discovered_ins
 type Instance = { id: string; run_dir: string; has_control_socket: boolean };
 type Frame = { w: number; h: number; at: string; black: boolean };
 
+// Never surface raw socket/OS errors: a missing control.sock is simply
+// "instance not running" (leftover run dir), whatever the backend phrasing.
+const friendlyError = (e: unknown) => {
+  const m = String(e);
+  return /control\.sock|os error 2|No such file|instance not running/i.test(m)
+    ? "实例未运行：先在左侧填 APK 路径点「安装并运行」，或清理残留实例目录"
+    : m;
+};
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export default function App() {
@@ -37,6 +46,7 @@ export default function App() {
   const envInFlight = useRef(false);
   const refreshInFlight = useRef(false);
   const grabInFlight = useRef(false);
+  const instancesRef = useRef<Instance[]>([]);
 
   // Environment probe is comparatively expensive and rarely changes: run it
   // once at startup (and on demand via 重新检测), not on every poll tick.
@@ -54,8 +64,13 @@ export default function App() {
     try {
       const [i, l] = await Promise.all([
         invoke<Instance[]>("list_instances"), invoke<string[]>("app_log")]);
-      setInstances(i); setLog(l);
-      setSelected((s) => s || i.find((x) => x.has_control_socket)?.id || i[0]?.id || "");
+      setInstances(i); instancesRef.current = i; setLog(l);
+      // Auto-select only a running instance. A leftover dir without
+      // control.sock is stopped: selecting it would poll a dead socket
+      // every 2s and spam raw connect errors.
+      setSelected((s) =>
+        (s && i.some((x) => x.id === s) ? s : "")
+        || i.find((x) => x.has_control_socket)?.id || "");
     } catch { /* preview mode */ }
     finally { refreshInFlight.current = false; }
   }, []);
@@ -81,6 +96,9 @@ export default function App() {
 
   const grab = useCallback(async () => {
     if (!selected || grabInFlight.current) return;
+    // Known-stopped instance (no control.sock): do not poll a dead socket.
+    const known = instancesRef.current.find((x) => x.id === selected);
+    if (known && !known.has_control_socket) return;
     grabInFlight.current = true;
     try {
       const url = await invoke<string>("screenshot", { instance: selected });
@@ -92,7 +110,7 @@ export default function App() {
     } catch (e) {
       // Never fail silently: a black/stale preview with no reason is the
       // exact confusion this state exists to prevent.
-      setShotError(String(e));
+      setShotError(friendlyError(e));
     } finally { grabInFlight.current = false; }
   }, [selected]);
   useEffect(() => {
@@ -128,7 +146,7 @@ export default function App() {
       const out = await invoke<string>("control", { instance: selected, command });
       if (show) { setPanel(out.slice(0, 20000)); setPanelTitle(title || command); }
       setTimeout(grab, 350);
-    } catch (e) { setPanel(String(e)); setPanelTitle("命令失败"); }
+    } catch (e) { setPanel(friendlyError(e)); setPanelTitle("命令失败"); }
   }, [selected, grab]);
 
   const launch = async () => {
@@ -146,6 +164,14 @@ export default function App() {
       for (const wait of [600, 1500, 3000]) { await sleep(wait); await grab(); }
     } catch (e) { setPanel(String(e)); setPanelTitle("启动失败"); }
     finally { setBusy(false); }
+  };
+
+  const cleanupStale = async (id: string) => {
+    try {
+      await invoke("cleanup_stale_instance", { instance: id });
+      if (selected === id) { setSelected(""); setShot(""); setFrame(null); setShotError(""); }
+      await refresh();
+    } catch (e) { setPanel(friendlyError(e)); setPanelTitle("清理失败"); }
   };
 
   // ---- gestures -----------------------------------------------------------
@@ -275,7 +301,10 @@ export default function App() {
   };
 
   const runtimeReady = !!env?.tools.find((t) => t.name === "android")?.found;
-  const frameState = shotError ? "截图失败"
+  const selectedInstance = instances.find((i) => i.id === selected);
+  const selectedRunning = !!selectedInstance?.has_control_socket;
+  const frameState = selected && !selectedRunning ? "实例未运行"
+    : shotError ? "截图失败"
     : !selected ? "未选实例"
     : !shot ? "等待首帧"
     : frame?.black ? "全黑帧（应用可能未启动或正在启动）"
@@ -318,8 +347,15 @@ export default function App() {
                   <span className={i.has_control_socket ? "dot on" : "dot"} />
                   <div className="instance-text">
                     <div className="ellipsis">{i.id}</div>
-                    <div className="hint ellipsis">{i.run_dir}</div>
+                    <div className="hint ellipsis">
+                      {i.has_control_socket ? "运行中" : "已停止（残留目录）"} · {i.run_dir}
+                    </div>
                   </div>
+                  {!i.has_control_socket && (
+                    <button title="删除残留实例目录"
+                      onClick={(e) => { e.stopPropagation(); cleanupStale(i.id); }}>
+                      清理残留
+                    </button>)}
                 </div>))}
           </section>
           <section>
@@ -347,7 +383,7 @@ export default function App() {
             <span className="spacer" />
             <label className="check"><input type="checkbox" checked={autoShot}
               onChange={(e) => setAutoShot(e.target.checked)} /> 自动刷新</label>
-            <button disabled={!selected} onClick={grab}>📷 截图</button>
+            <button disabled={!selectedRunning} onClick={grab}>📷 截图</button>
             <button disabled={!shot} onClick={() => { const a = document.createElement("a");
               a.href = shot; a.download = `droidsimdesk-${selected}.png`; a.click(); }}>保存截图</button>
           </div>
@@ -373,26 +409,37 @@ export default function App() {
                       </div>)}
                   </>
                 : <div className="phone-screen"><div className="phone-title">画面预览</div>
-                    <p>{shotError || "实例运行后这里显示实时截图。"}</p>
-                    <p className="hint">点按 / 滑动 / 长按 / 滚轮 / 双指捏合 / 方向键都可操作</p>
-                    {selected && <button onClick={grab}>重新截图</button>}
+                    {selected && !selectedRunning ? <>
+                      <p>实例 {selected} 未运行</p>
+                      <p className="hint">这是停止后残留的实例目录，没有 control.sock。
+                        {apk ? "点下面按钮即可重新安装并运行。" : "先在左侧填 APK 路径，再点「安装并运行」。"}</p>
+                      <div className="controls">
+                        <button className="primary" disabled={busy || !apk} onClick={launch}>
+                          {busy ? "启动中…" : "▶ 安装并运行"}</button>
+                        <button onClick={() => cleanupStale(selected)}>清理残留目录</button>
+                      </div>
+                    </> : <>
+                      <p>{shotError || "实例运行后这里显示实时截图。"}</p>
+                      <p className="hint">点按 / 滑动 / 长按 / 滚轮 / 双指捏合 / 方向键都可操作</p>
+                      {selected && <button onClick={grab}>重新截图</button>}
+                    </>}
                   </div>}
             </div>
           </div>
           <div className="controls">
-            <button disabled={!selected} onClick={() => ctl("back")}>◀ Back</button>
-            <button disabled={!selected} onClick={() => ctl("input key HOME")}>● Home</button>
-            <button disabled={!selected} onClick={() => ctl("rotate right")}>⟳ 旋转</button>
-            <button disabled={!selected} onClick={() => ctl("dump-views", true, "视图树")}>视图树</button>
-            <button disabled={!selected} onClick={() => ctl("logcat -t 200", true, "logcat")}>logcat</button>
-            <button disabled={!selected} onClick={async () => {
+            <button disabled={!selectedRunning} onClick={() => ctl("back")}>◀ Back</button>
+            <button disabled={!selectedRunning} onClick={() => ctl("input key HOME")}>● Home</button>
+            <button disabled={!selectedRunning} onClick={() => ctl("rotate right")}>⟳ 旋转</button>
+            <button disabled={!selectedRunning} onClick={() => ctl("dump-views", true, "视图树")}>视图树</button>
+            <button disabled={!selectedRunning} onClick={() => ctl("logcat -t 200", true, "logcat")}>logcat</button>
+            <button disabled={!selectedRunning} onClick={async () => {
               await invoke("stop_instance", { instance: selected }).catch(() => {});
               setShot(""); setFrame(null); refresh(); }}>■ 停止</button>
             <input className="field grow" placeholder="输入文本发送到焦点输入框" value={text}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter" && text) {
                 ctl(`input text ${JSON.stringify(text)}`); setText(""); } }} />
-            <button disabled={!selected || !text} onClick={() => {
+            <button disabled={!selectedRunning || !text} onClick={() => {
               ctl(`input text ${JSON.stringify(text)}`); setText(""); }}>发送</button>
           </div>
           <p className="hint gesture-help">
