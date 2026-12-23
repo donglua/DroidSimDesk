@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import {
+  blackRatio, classifyGesture, gestureCommand, pinchCommand,
+  scrollCommand, toDevicePoint, type Point,
+} from "./gesture";
 
 type ToolStatus = { name: string; found: boolean; path: string | null };
 type EnvReport = { os: string; arch: string; tools: ToolStatus[]; discovered_instances: number };
 type Instance = { id: string; run_dir: string; has_control_socket: boolean };
+type Frame = { w: number; h: number; at: string; black: boolean };
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export default function App() {
   const [env, setEnv] = useState<EnvReport | null>(null);
@@ -16,10 +23,16 @@ export default function App() {
   const [pkg, setPkg] = useState("");
   const [busy, setBusy] = useState(false);
   const [shot, setShot] = useState<string>("");
+  const [shotError, setShotError] = useState<string>("");
+  const [frame, setFrame] = useState<Frame | null>(null);
   const [autoShot, setAutoShot] = useState(true);
   const [text, setText] = useState("");
   const [panel, setPanel] = useState("");
+  const [panelTitle, setPanelTitle] = useState("");
+  const [gestureHint, setGestureHint] = useState("");
+  const [logOpen, setLogOpen] = useState(true);
   const imgRef = useRef<HTMLImageElement>(null);
+  const logRef = useRef<HTMLPreElement>(null);
 
   const envInFlight = useRef(false);
   const refreshInFlight = useRef(false);
@@ -50,6 +63,10 @@ export default function App() {
     refreshEnv(); refresh();
     const t = setInterval(refresh, 3000); return () => clearInterval(t);
   }, [refresh, refreshEnv]);
+  useEffect(() => {
+    const el = logRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [log, logOpen]);
 
   useEffect(() => {
     let un: (() => void) | undefined;
@@ -65,41 +82,204 @@ export default function App() {
   const grab = useCallback(async () => {
     if (!selected || grabInFlight.current) return;
     grabInFlight.current = true;
-    try { setShot(await invoke<string>("screenshot", { instance: selected })); }
-    catch { /* not running */ }
-    finally { grabInFlight.current = false; }
+    try {
+      const url = await invoke<string>("screenshot", { instance: selected });
+      if (!url.startsWith("data:image/png;base64,") || url.length < 100) {
+        throw new Error("截图返回为空或不是 PNG");
+      }
+      setShot(url);
+      setShotError("");
+    } catch (e) {
+      // Never fail silently: a black/stale preview with no reason is the
+      // exact confusion this state exists to prevent.
+      setShotError(String(e));
+    } finally { grabInFlight.current = false; }
   }, [selected]);
   useEffect(() => {
+    setShot(""); setFrame(null); setShotError("");
     grab();
     if (!autoShot) return;
     const t = setInterval(grab, 2000); return () => clearInterval(t);
   }, [grab, autoShot]);
 
-  const ctl = async (command: string, show = false) => {
+  // Inspect each decoded frame: dimensions, arrival time, all-black check.
+  const onShotLoad = () => {
+    const img = imgRef.current;
+    if (!img) return;
+    let black = false;
+    try {
+      const c = document.createElement("canvas");
+      c.width = 54; c.height = 120;
+      const ctx = c.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        black = blackRatio(ctx.getImageData(0, 0, c.width, c.height).data) > 0.98;
+      }
+    } catch { /* canvas unavailable: leave black=false */ }
+    setFrame({
+      w: img.naturalWidth, h: img.naturalHeight,
+      at: new Date().toLocaleTimeString(), black,
+    });
+  };
+
+  const ctl = useCallback(async (command: string, show = false, title = "") => {
     if (!selected) return;
     try {
       const out = await invoke<string>("control", { instance: selected, command });
-      if (show) setPanel(out.slice(0, 20000));
+      if (show) { setPanel(out.slice(0, 20000)); setPanelTitle(title || command); }
       setTimeout(grab, 350);
-    } catch (e) { setPanel(String(e)); }
-  };
+    } catch (e) { setPanel(String(e)); setPanelTitle("命令失败"); }
+  }, [selected, grab]);
+
   const launch = async () => {
-    setBusy(true); setPanel("启动中…首次运行 Android CLI 会下载约 600MB 运行时包，请稍候。");
+    setBusy(true);
+    setPanelTitle("启动");
+    setPanel("启动中…首次运行 Android CLI 会下载约 600MB 运行时包，请稍候。");
     try {
       const out = await invoke<string>("launch_apk", {
         apk, instance: selected || "desk1", port: 15555, package: pkg || null });
-      setPanel(out); if (!selected) setSelected("desk1");
-      await refresh(); setTimeout(grab, 800);
-    } catch (e) { setPanel(String(e)); } finally { setBusy(false); }
+      setPanel(out); setPanelTitle("启动结果");
+      if (!selected) setSelected("desk1");
+      await refresh();
+      // The first frames after am start are often black while the app draws
+      // its first window; retry a few times instead of sitting on black.
+      for (const wait of [600, 1500, 3000]) { await sleep(wait); await grab(); }
+    } catch (e) { setPanel(String(e)); setPanelTitle("启动失败"); }
+    finally { setBusy(false); }
   };
-  const tap = (e: React.MouseEvent) => {
-    const img = imgRef.current; if (!img || !selected) return;
-    const r = img.getBoundingClientRect();
-    const x = Math.round((e.clientX - r.left) / r.width * img.naturalWidth);
-    const y = Math.round((e.clientY - r.top) / r.height * img.naturalHeight);
-    ctl(`input tap ${x} ${y}`);
+
+  // ---- gestures -----------------------------------------------------------
+  const pointers = useRef(new Map<number, { clientX: number; clientY: number }>());
+  const gestureStart = useRef<{ at: number; clientX: number; clientY: number; dev: Point } | null>(null);
+  const pinchStart = useRef<{ dist: number; center: Point; at: number } | null>(null);
+  const wheelAcc = useRef({ dy: 0, dx: 0, at: 0, dev: null as Point | null });
+
+  const devicePoint = (clientX: number, clientY: number): Point | null => {
+    const img = imgRef.current;
+    if (!img || !img.naturalWidth) return null;
+    return toDevicePoint(clientX, clientY, img.getBoundingClientRect(),
+      { width: img.naturalWidth, height: img.naturalHeight });
   };
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (!selected || !shot) return;
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    pointers.current.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
+    if (pointers.current.size === 2) {
+      const [a, b] = [...pointers.current.values()];
+      const center = devicePoint((a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2);
+      const img = imgRef.current;
+      if (center && img) {
+        const scale = img.naturalWidth / img.getBoundingClientRect().width;
+        pinchStart.current = {
+          dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) * scale / 2,
+          center, at: performance.now(),
+        };
+      }
+      gestureStart.current = null;
+      return;
+    }
+    const dev = devicePoint(e.clientX, e.clientY);
+    if (dev) {
+      gestureStart.current = { at: performance.now(), clientX: e.clientX, clientY: e.clientY, dev };
+    }
+  };
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (pointers.current.has(e.pointerId)) {
+      pointers.current.set(e.pointerId, { clientX: e.clientX, clientY: e.clientY });
+    }
+  };
+
+  const onPointerUp = async (e: React.PointerEvent) => {
+    const wasPinch = pinchStart.current;
+    if (wasPinch && pointers.current.size === 2) {
+      // First finger lifts: measure final spread against the other finger's
+      // last known position, then send one pinch command.
+      const other = [...pointers.current.entries()]
+        .find(([id]) => id !== e.pointerId)?.[1];
+      const img = imgRef.current;
+      pinchStart.current = null;
+      pointers.current.delete(e.pointerId);
+      if (other && img) {
+        const scale = img.naturalWidth / img.getBoundingClientRect().width;
+        const endDist = Math.hypot(e.clientX - other.clientX, e.clientY - other.clientY)
+          * scale / 2;
+        setGestureHint(endDist > wasPinch.dist ? "双指放大" : "双指缩小");
+        await ctl(pinchCommand(wasPinch.center, wasPinch.dist, endDist,
+          performance.now() - wasPinch.at));
+      }
+      return;
+    }
+    pointers.current.delete(e.pointerId);
+    if (wasPinch) return; // second finger of a finished pinch
+    const start = gestureStart.current;
+    gestureStart.current = null;
+    if (!start || !selected) return;
+    const dev = devicePoint(e.clientX, e.clientY) ?? start.dev;
+    const cssDist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
+    const g = classifyGesture(start.dev, dev, performance.now() - start.at, cssDist);
+    const cmds = gestureCommand(g);
+    if (g.kind === "long-press") {
+      setGestureHint(`长按 ${g.at.x},${g.at.y}`);
+      await ctl(cmds[0]);
+      await sleep(g.ms);
+      await ctl(cmds[1]);
+    } else {
+      setGestureHint(g.kind === "tap"
+        ? `点按 ${g.at.x},${g.at.y}`
+        : `滑动 ${g.from.x},${g.from.y} → ${g.to.x},${g.to.y}`);
+      await ctl(cmds[0]);
+    }
+  };
+
+  const onWheel = (e: React.WheelEvent) => {
+    if (!selected || !shot) return;
+    const dev = devicePoint(e.clientX, e.clientY);
+    if (!dev) return;
+    if (e.ctrlKey || e.metaKey) {
+      // Trackpad pinch arrives as ctrl+wheel in WebKit.
+      const r2 = 240 * Math.exp(-e.deltaY / 240);
+      setGestureHint(e.deltaY < 0 ? "放大" : "缩小");
+      ctl(pinchCommand(dev, 240, r2, 200));
+      return;
+    }
+    const acc = wheelAcc.current;
+    acc.dy += e.deltaY; acc.dx += e.deltaX; acc.dev = dev;
+    const now = performance.now();
+    if (now - acc.at < 120) return; // throttle: one scroll per 120ms
+    acc.at = now;
+    const cmd = scrollCommand(dev, acc.dy, acc.dx);
+    acc.dy = 0; acc.dx = 0;
+    setGestureHint("滚轮滚动");
+    ctl(cmd);
+  };
+
+  const onStageKey = (e: React.KeyboardEvent) => {
+    if (!selected || !frame) return;
+    const cx = Math.round(frame.w / 2), cy = Math.round(frame.h / 2);
+    const dx = Math.round(frame.w * 0.35), dy = Math.round(frame.h * 0.3);
+    const swipe = (x1: number, y1: number, x2: number, y2: number) =>
+      ctl(`input swipe ${x1} ${y1} ${x2} ${y2} 250`);
+    switch (e.key) {
+      case "ArrowUp": swipe(cx, cy + dy, cx, cy - dy); break;
+      case "ArrowDown": swipe(cx, cy - dy, cx, cy + dy); break;
+      case "ArrowLeft": swipe(cx + dx, cy, cx - dx, cy); break;
+      case "ArrowRight": swipe(cx - dx, cy, cx + dx, cy); break;
+      case "Escape": case "Backspace": ctl("back"); break;
+      case "Enter": ctl("input key ENTER"); break;
+      default: return;
+    }
+    e.preventDefault();
+    setGestureHint(`键盘 ${e.key}`);
+  };
+
   const runtimeReady = !!env?.tools.find((t) => t.name === "android")?.found;
+  const frameState = shotError ? "截图失败"
+    : !selected ? "未选实例"
+    : !shot ? "等待首帧"
+    : frame?.black ? "全黑帧（应用可能未启动或正在启动）"
+    : "画面正常";
 
   return (
     <div className={dark ? "app dark" : "app light"}>
@@ -114,60 +294,100 @@ export default function App() {
       </header>
       <main className="layout">
         <aside className="sidebar">
-          <h2>运行 APK</h2>
-          <input className="field" placeholder="APK 路径（或拖拽 APK 到窗口）" value={apk}
-            onChange={(e) => setApk(e.target.value)} />
-          <input className="field" placeholder="包名（留空自动识别，需 aapt2）" value={pkg}
-            onChange={(e) => setPkg(e.target.value)} />
-          <button className="primary wide" disabled={busy || !apk} onClick={launch}>
-            {busy ? "启动中…" : "▶ 安装并运行"}</button>
-          {!runtimeReady && <p className="hint">{env?.os === "macos"
-            ? "先装 Android CLI：curl -fsSL https://dl.google.com/android/cli/latest/darwin_arm64/install.sh | bash"
-            : "先装 Android CLI（Linux 版）；装好后点「重新检测」，无需手动配置 PATH。"}
-            droidsim 藏在 ANDROID_CLI_APKSIM=1 开关后，本应用会自动带上。</p>}
-          <h2>实例</h2>
-          {instances.length === 0
-            ? <div className="empty"><p>暂无实例</p>
-                <p className="hint">运行一个 APK 后，实例会出现在 ~/.apksim/run 下并自动列出。</p></div>
-            : instances.map((i) => (
-              <div key={i.id} className={i.id === selected ? "instance sel" : "instance"}
-                onClick={() => setSelected(i.id)}>
-                <span className={i.has_control_socket ? "dot on" : "dot"} />
-                <div><div>{i.id}</div><div className="hint">{i.run_dir}</div></div>
-              </div>))}
-          <h2>环境自检 <button onClick={refreshEnv}>重新检测</button></h2>
-          <div className="env">
-            <div>{env ? `${env.os} / ${env.arch}` : "预览模式"}</div>
-            {env?.tools.map((t) => (
-              <div key={t.name} className="tool">
-                <span className={t.found ? "dot on" : "dot off"} />
-                {t.name}<span className="hint">{t.path ?? "未找到"}</span>
-              </div>))}
-          </div>
+          <section>
+            <h2>运行 APK</h2>
+            <input className="field" placeholder="APK 路径（或拖拽 APK 到窗口）" value={apk}
+              title={apk} onChange={(e) => setApk(e.target.value)} />
+            <input className="field" placeholder="包名（留空自动识别，需 aapt2）" value={pkg}
+              onChange={(e) => setPkg(e.target.value)} />
+            <button className="primary wide" disabled={busy || !apk} onClick={launch}>
+              {busy ? "启动中…" : "▶ 安装并运行"}</button>
+            {!runtimeReady && <p className="hint">{env?.os === "macos"
+              ? "先装 Android CLI：curl -fsSL https://dl.google.com/android/cli/latest/darwin_arm64/install.sh | bash"
+              : "先装 Android CLI（Linux 版）；装好后点「重新检测」，无需手动配置 PATH。"}
+              droidsim 藏在 ANDROID_CLI_APKSIM=1 开关后，本应用会自动带上。</p>}
+          </section>
+          <section>
+            <h2>实例</h2>
+            {instances.length === 0
+              ? <div className="empty"><p>暂无实例</p>
+                  <p className="hint">运行一个 APK 后，实例会出现在 ~/.apksim/run 下并自动列出。</p></div>
+              : instances.map((i) => (
+                <div key={i.id} className={i.id === selected ? "instance sel" : "instance"}
+                  onClick={() => setSelected(i.id)} title={i.run_dir}>
+                  <span className={i.has_control_socket ? "dot on" : "dot"} />
+                  <div className="instance-text">
+                    <div className="ellipsis">{i.id}</div>
+                    <div className="hint ellipsis">{i.run_dir}</div>
+                  </div>
+                </div>))}
+          </section>
+          <section>
+            <h2>环境自检 <button onClick={refreshEnv}>重新检测</button></h2>
+            <div className="env">
+              <div>{env ? `${env.os} / ${env.arch}` : "预览模式"}</div>
+              {env?.tools.map((t) => (
+                <div key={t.name} className="tool" title={t.path ?? "未找到"}>
+                  <span className={t.found ? "dot on" : "dot off"} />
+                  <span className="tool-name">{t.name}</span>
+                  <span className="hint ellipsis">{t.path ?? "未找到"}</span>
+                </div>))}
+            </div>
+          </section>
         </aside>
-        <section className="stage">
-          <div className="phone">
-            {shot
-              ? <img ref={imgRef} src={shot} className="shot" onClick={tap} alt="droidsim 画面（点击即触摸）" />
-              : <div className="phone-screen"><div className="phone-title">画面预览</div>
-                  <p>实例运行后这里显示实时截图，<br/>点击画面即发送触摸。</p></div>}
+        <section className="stage" tabIndex={0} onKeyDown={onStageKey}
+          aria-label="设备画面，支持点按、滑动、长按、滚轮与方向键">
+          <div className="stage-head">
+            <span className={frame?.black || shotError ? "pill warn" : "pill ok"}>{frameState}</span>
+            <span className="hint">
+              {selected || "无实例"}
+              {frame ? ` · ${frame.w}×${frame.h} · ${frame.at}` : ""}
+              {gestureHint ? ` · ${gestureHint}` : ""}
+            </span>
+            <span className="spacer" />
+            <label className="check"><input type="checkbox" checked={autoShot}
+              onChange={(e) => setAutoShot(e.target.checked)} /> 自动刷新</label>
+            <button disabled={!selected} onClick={grab}>📷 截图</button>
+            <button disabled={!shot} onClick={() => { const a = document.createElement("a");
+              a.href = shot; a.download = `droidsimdesk-${selected}.png`; a.click(); }}>保存截图</button>
+          </div>
+          <div className="phone-wrap">
+            <div className="phone">
+              {shot
+                ? <>
+                    <img ref={imgRef} src={shot} className="shot" alt="droidsim 画面"
+                      draggable={false} onLoad={onShotLoad}
+                      onPointerDown={onPointerDown} onPointerMove={onPointerMove}
+                      onPointerUp={onPointerUp} onPointerCancel={onPointerUp}
+                      onWheel={onWheel} />
+                    {(frame?.black || shotError) && (
+                      <div className="frame-overlay">
+                        <p>{shotError ? "截图失败" : "画面全黑"}</p>
+                        <p className="hint">{shotError
+                          || "实例在跑但应用还没画出首帧，或应用已退出。可以等几秒、点重新截图，或看 logcat。"}</p>
+                        <div className="controls">
+                          <button onClick={grab}>重新截图</button>
+                          <button disabled={!selected}
+                            onClick={() => ctl("logcat -t 200", true, "logcat")}>看 logcat</button>
+                        </div>
+                      </div>)}
+                  </>
+                : <div className="phone-screen"><div className="phone-title">画面预览</div>
+                    <p>{shotError || "实例运行后这里显示实时截图。"}</p>
+                    <p className="hint">点按 / 滑动 / 长按 / 滚轮 / 双指捏合 / 方向键都可操作</p>
+                    {selected && <button onClick={grab}>重新截图</button>}
+                  </div>}
+            </div>
           </div>
           <div className="controls">
             <button disabled={!selected} onClick={() => ctl("back")}>◀ Back</button>
             <button disabled={!selected} onClick={() => ctl("input key HOME")}>● Home</button>
             <button disabled={!selected} onClick={() => ctl("rotate right")}>⟳ 旋转</button>
-            <button disabled={!selected} onClick={grab}>📷 截图</button>
-            <button disabled={!shot} onClick={() => { const a = document.createElement("a");
-              a.href = shot; a.download = `droidsimdesk-${selected}.png`; a.click(); }}>保存截图</button>
-            <label className="check"><input type="checkbox" checked={autoShot}
-              onChange={(e) => setAutoShot(e.target.checked)} /> 自动刷新</label>
-            <button disabled={!selected} onClick={() => ctl("dump-views", true)}>视图树</button>
-            <button disabled={!selected} onClick={() => ctl("logcat -t 200", true)}>logcat</button>
+            <button disabled={!selected} onClick={() => ctl("dump-views", true, "视图树")}>视图树</button>
+            <button disabled={!selected} onClick={() => ctl("logcat -t 200", true, "logcat")}>logcat</button>
             <button disabled={!selected} onClick={async () => {
               await invoke("stop_instance", { instance: selected }).catch(() => {});
-              setShot(""); refresh(); }}>■ 停止</button>
-          </div>
-          <div className="controls">
+              setShot(""); setFrame(null); refresh(); }}>■ 停止</button>
             <input className="field grow" placeholder="输入文本发送到焦点输入框" value={text}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter" && text) {
@@ -175,12 +395,26 @@ export default function App() {
             <button disabled={!selected || !text} onClick={() => {
               ctl(`input text ${JSON.stringify(text)}`); setText(""); }}>发送</button>
           </div>
-          {panel && <pre className="panel">{panel}</pre>}
+          <p className="hint gesture-help">
+            手势：点按、拖动滑动、按住长按、滚轮滚动、Ctrl/⌘+滚轮或双指捏合缩放；
+            点画面后方向键滑动、Esc 返回、Enter 确认。黑边区域不发送触摸。
+          </p>
+          {panel && (
+            <div className="panel-wrap">
+              <div className="panel-head">
+                <span>{panelTitle || "输出"}</span>
+                <button onClick={() => setPanel("")}>关闭</button>
+              </div>
+              <pre className="panel">{panel}</pre>
+            </div>)}
         </section>
       </main>
-      <footer className="drawer">
-        <div className="drawer-head">日志</div>
-        <pre>{log.join("\n")}</pre>
+      <footer className={logOpen ? "drawer" : "drawer closed"}>
+        <div className="drawer-head">
+          <span>日志</span>
+          <button onClick={() => setLogOpen(!logOpen)}>{logOpen ? "收起" : "展开"}</button>
+        </div>
+        {logOpen && <pre ref={logRef}>{log.join("\n")}</pre>}
       </footer>
     </div>
   );

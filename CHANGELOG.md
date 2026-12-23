@@ -5,7 +5,8 @@
 首个可用版本。
 
 - 拖拽或填写 APK 路径，一键安装并运行：自动起 apksim adbd 实例、Safe-ADB 安装启动，包名可由 aapt2 自动识别
-- 实时截图预览（control.sock `screenshot` 轮询，可关自动刷新），点击画面即触摸，支持保存截图 PNG
+- 实时截图预览（control.sock `screenshot` 轮询，可关自动刷新），支持保存截图 PNG；手势操作：点按、拖动滑动、长按、滚轮滚动、Ctrl/⌘+滚轮或双指捏合缩放、方向键滑动，黑边区域不发送触摸
+- 黑屏不再无声：全黑帧与截图失败在画面上明示状态、帧尺寸与时间，可重新截图或看 logcat；启动后自动重试首帧。布局改为画面按窗口高度自适应、侧栏独立滚动、输出与日志可收起，路径省略显示且悬停看全文
 - Back / Home / 旋转 / 文本输入 / 视图树（dump-views）/ logcat / 停止实例
 - 实例自动发现（`~/.apksim/run/*/control.sock`）、环境自检（android/adb/aapt2）、深浅色切换
 - Rust core 与 Tauri 壳分离：core 不依赖 Tauri，含状态机、Safe-ADB 守卫、control.sock 客户端

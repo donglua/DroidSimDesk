@@ -10,7 +10,7 @@ droidsim 运行时仅 macOS arm64 与 Linux x86_64，本应用也只发布这两
 ## 能做什么
 
 - 拖拽或填写 APK 路径，一键安装并运行（自动起 apksim adbd 实例、Safe-ADB 安装启动）
-- 实时截图预览（control.sock `screenshot` 轮询），点击画面即触摸
+- 实时截图预览（control.sock `screenshot` 轮询）：点按、拖动滑动、长按、滚轮滚动、Ctrl/⌘+滚轮或双指捏合缩放、方向键滑动；全黑帧与截图失败会在画面上明示原因并可一键看 logcat
 - Back / Home / 旋转 / 文本输入 / 视图树（dump-views）/ logcat / 停止实例
 - 实例自动发现（`~/.apksim/run/*/control.sock`）、环境自检、深浅色
 
