@@ -88,8 +88,10 @@ pub fn terminate_child(child: &mut Child) {
     #[cfg(unix)]
     {
         let pgid = child.id();
+        // The -- separator is load-bearing: without it procps kill
+        // parses the negative pgid as options and signals our own group.
         let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{pgid}")])
+            .args(["-s", "TERM", "--", &format!("-{pgid}")])
             .stdout(Stdio::null()).stderr(Stdio::null())
             .status();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -103,7 +105,7 @@ pub fn terminate_child(child: &mut Child) {
             }
         }
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pgid}")])
+            .args(["-s", "KILL", "--", &format!("-{pgid}")])
             .stdout(Stdio::null()).stderr(Stdio::null())
             .status();
     }
